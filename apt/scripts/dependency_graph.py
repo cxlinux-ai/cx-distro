@@ -124,7 +124,12 @@ def export_graph(resolution, paths, check):
         source = graph_source(edges, parents, groups)
         for path in paths:
             data = render(path, source, parents)
-            with path.open("xb") as output:
-                output.write(data)
+            output = path.open("xb")
+            try:
+                with output as stream:
+                    stream.write(data)
+            except OSError:
+                path.unlink(missing_ok=True)
+                raise
             print(f"Graph saved: {path}")
     return bool(groups)

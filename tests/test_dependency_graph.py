@@ -86,6 +86,28 @@ class GraphTests(unittest.TestCase):
         self.assertEqual(self.cli("shared", "--graph", path)[0], 2)
         self.assertEqual(path.read_text(), dot)
 
+    def test_failed_flush_allows_retry(self):
+        dest = self.folder / "demo.dot"
+        real_open = Path.open
+
+        @contextlib.contextmanager
+        def fail_on_close():
+            with real_open(dest, "xb") as stream:
+                yield stream
+            raise OSError("disk full")
+
+        def failing_open(path, mode="r", **kwargs):
+            if path == dest and mode == "xb":
+                return fail_on_close()
+            return real_open(path, mode, **kwargs)
+
+        with patch.object(Path, "open", failing_open):
+            status, log = self.cli("demo", "--graph", dest)
+            self.assertEqual(status, 2)
+            self.assertIn("disk full", log)
+        self.assertFalse(dest.exists())
+        self.assertEqual(self.cli("demo", "--graph", dest)[0], 0)
+
     def test_invalid_names_and_output_formats(self):
         with self.assertRaises(ValueError):
             graph.graph_source({'bad"</script>': []}, {}, [])
