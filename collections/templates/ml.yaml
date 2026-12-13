@@ -1,0 +1,13 @@
+collection: ml
+version: 1.0.0
+description: CPU machine learning with NumPy, pandas and scikit-learn
+packages:
+- python3-venv
+- python3-numpy
+- python3-pandas
+- python3-sklearn
+- python3-matplotlib
+configurations:
+  hardware:
+    min_ram_mib: 8192
+    min_free_mib: 6144

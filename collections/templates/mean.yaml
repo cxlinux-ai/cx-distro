@@ -1,0 +1,12 @@
+collection: mean
+version: 1.0.0
+description: Express and Node.js tools for Angular projects
+packages:
+- nodejs
+- npm
+- node-express
+- node-typescript
+configurations:
+  hardware:
+    min_ram_mib: 4096
+    min_free_mib: 4096

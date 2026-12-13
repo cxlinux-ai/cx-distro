@@ -1,0 +1,11 @@
+collection: postgres
+version: 1.0.0
+description: PostgreSQL server and development headers
+packages:
+- postgresql
+- postgresql-client
+- libpq-dev
+configurations:
+  hardware:
+    min_ram_mib: 2048
+    min_free_mib: 3072

@@ -1,0 +1,13 @@
+collection: mern
+version: 1.0.0
+description: Express and Node.js tools for React projects
+packages:
+- nodejs
+- npm
+- node-express
+- node-react
+- node-react-dom
+configurations:
+  hardware:
+    min_ram_mib: 4096
+    min_free_mib: 4096
