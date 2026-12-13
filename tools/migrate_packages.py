@@ -147,8 +147,14 @@ def main(argv=None):
                 "packages": roots,
                 "configurations": settings,
             }
-            with args.output.open("x", encoding="utf-8") as stream:
-                yaml.safe_dump(document, stream, sort_keys=False, allow_unicode=True)
+            content = yaml.safe_dump(document, sort_keys=False, allow_unicode=True)
+            stream = args.output.open("x", encoding="utf-8")
+            try:
+                with stream:
+                    stream.write(content)
+            except OSError:
+                args.output.unlink(missing_ok=True)
+                raise
             print(f"Wrote {args.output}")
         return 0
     except (OSError, ValueError, CollectionError, yaml.YAMLError) as error:

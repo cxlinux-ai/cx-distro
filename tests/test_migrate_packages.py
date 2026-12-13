@@ -4,6 +4,7 @@ import io
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
@@ -94,6 +95,24 @@ class MigrationTests(unittest.TestCase):
                 self.assertEqual(code, 1, log)
                 self.assertIn(reason, log)
                 self.assertFalse(self.output.exists())
+
+    def test_partial_output_does_not_block_retry(self):
+        real_open = Path.open
+
+        class FailingStream(io.StringIO):
+            def write(self, data):
+                raise OSError("disk full")
+
+        def failing_open(path, mode="r", **kwargs):
+            if mode == "x":
+                path.write_text("partial")
+                return FailingStream()
+            return real_open(path, mode, **kwargs)
+
+        with patch.object(Path, "open", failing_open):
+            self.assertEqual(self.cli("apt", "editor", "--output", str(self.output))[0], 2)
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.cli("apt", "editor", "--output", str(self.output))[0], 0)
 
     def test_existing_output_is_preserved(self):
         self.output.write_text("keep")
