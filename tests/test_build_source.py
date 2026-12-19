@@ -1,0 +1,189 @@
+# SPDX-License-Identifier: BUSL-1.1
+"""Offline command-boundary tests. Never run a build, apt or sudo on the test host."""
+import contextlib
+import io
+import os
+import runpy
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+SCRIPT = Path(__file__).resolve().parents[1] / "apt/scripts/build-source.py"
+main = runpy.run_path(str(SCRIPT))["main"]
+
+
+class BuildTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name) / "cache with spaces"
+        self.calls = []
+        self.failed_tool = None
+        self.dsc = b"source A"
+        self.version = "1:2.0-1"
+        self.source = "demo"
+        self.binaries = ["demo", "demo-doc"]
+        self.packages = "make 4.3\n"
+        self.uid = 1000
+
+    def command(self, args, *, cwd=None, **kwargs):
+        args = list(map(str, args))
+        self.assertIs(kwargs.get("check"), True)
+        self.assertFalse(kwargs.get("shell"))
+        self.calls.append(args)
+        cmd = args[0]
+        if cmd == self.failed_tool:
+            raise subprocess.CalledProcessError(1, args)
+        answer = ""
+        if cmd == "apt-get" and "source" in args:
+            if self.dsc is not None:
+                (Path(cwd) / "demo.dsc").write_bytes(self.dsc)
+        elif cmd == "dpkg-source":
+            self.assertIn("--require-strong-checksums", args)
+            (Path(cwd) / args[-1]).mkdir()
+        elif cmd == "dpkg-parsechangelog":
+            answer = self.version if "Version" in " ".join(args) else self.source
+        elif cmd == "dpkg":
+            answer = "amd64"
+        elif cmd == "dpkg-query":
+            answer = self.packages
+        elif cmd == "dpkg-buildpackage":
+            for binary in self.binaries:
+                (Path(cwd).parent / f"{binary}_2.0-1_all.deb").write_text(binary)
+        elif cmd == "dpkg-deb":
+            answer = Path(args[-2]).read_text()
+        elif cmd not in ("apt-get", "dpkg-checkbuilddeps", "sudo"):
+            self.fail(f"unexpected command: {args}")
+        return subprocess.CompletedProcess(args, 0, answer + "\n", "")
+
+    def invoke(self, *args):
+        self.calls.clear()
+        stream = io.StringIO()
+        with (patch.object(os, "geteuid", return_value=self.uid, create=True),
+              patch("subprocess.run", side_effect=self.command),
+              contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream)):
+            rc = main(["--cache-dir", str(self.root), *args])
+        self.log = stream.getvalue()
+        return rc
+
+    def commands(self):
+        return [cmd[0] for cmd in self.calls]
+
+    def test_pinned_build_with_profile_and_jobs(self):
+        self.assertEqual(self.invoke("demo@1:2.0-1", "--jobs", "3", "--profile", "stage1"), 0)
+        self.assertIn("demo=1:2.0-1", self.calls[0])
+        self.assertIn("--only-source", self.calls[0])
+        self.assertIn("--download-only", self.calls[0])
+        for tool in ("dpkg-checkbuilddeps", "dpkg-buildpackage"):
+            call = next(c for c in self.calls if c[0] == tool)
+            self.assertIn("-Pstage1", call)
+        self.assertIn("--jobs=3", next(c for c in self.calls if c[0] == "dpkg-buildpackage"))
+        self.assertEqual(len(list(self.root.rglob("*.deb"))), 2)
+        self.assertNotIn("sudo", self.commands())
+
+    def test_reuse_and_invalidation(self):
+        for expected, extra in [(True, []), (False, []), (True, ["--profile", "stage1"])]:
+            self.assertEqual(self.invoke("demo", *extra), 0)
+            self.assertEqual("dpkg-buildpackage" in self.commands(), expected)
+        self.dsc = b"new release"
+        self.assertEqual(self.invoke("demo"), 0)
+        self.assertIn("dpkg-buildpackage", self.commands())
+        self.packages = "make 4.4\n"
+        self.assertEqual(self.invoke("demo"), 0)
+        self.assertIn("dpkg-buildpackage", self.commands())
+
+    def test_corrupt_or_missing_artifact_never_installed(self):
+        self.assertEqual(self.invoke("demo"), 0)
+        path = next(self.root.rglob("demo_*.deb"))
+        path.write_bytes(b"corrupt")
+        self.assertNotEqual(self.invoke("demo", "--install", "demo"), 0)
+        self.assertNotIn("sudo", self.commands())
+        path.unlink()
+        self.assertNotEqual(self.invoke("demo", "--install", "demo"), 0)
+        self.assertNotIn("sudo", self.commands())
+
+    def test_missing_build_deps_show_remedy(self):
+        self.failed_tool = "dpkg-checkbuilddeps"
+        self.assertNotEqual(self.invoke("demo", "--install", "demo"), 0)
+        self.assertIn("build-dep", self.log)
+        self.assertNotIn("dpkg-buildpackage", self.commands())
+        self.assertNotIn("sudo", self.commands())
+
+    def test_command_failures_do_not_publish_partial_results(self):
+        for self.failed_tool in ("apt-get", "dpkg-source", "dpkg-buildpackage"):
+            with self.subTest(tool=self.failed_tool):
+                self.assertNotEqual(self.invoke("demo", "--install", "demo"), 0)
+                self.assertNotIn("sudo", self.commands())
+                self.assertFalse(list(self.root.rglob("*.deb")))
+
+    def test_wrong_source_or_version(self):
+        for name in ("other", "demo@1.0"):
+            self.assertNotEqual(self.invoke(name), 0)
+            self.assertNotIn("dpkg-buildpackage", self.commands())
+
+    def test_missing_source_or_binary(self):
+        self.binaries = []
+        self.assertNotEqual(self.invoke("demo"), 0)
+        self.dsc = None
+        self.assertNotEqual(self.invoke("demo"), 0)
+        self.assertNotIn("dpkg-source", self.commands())
+
+    def test_explicit_binary_only(self):
+        self.assertEqual(self.invoke("demo", "--install", "demo-doc"), 0)
+        call = self.calls[-1]
+        self.assertEqual(call[:-1], ["sudo", "--", "apt-get", "--no-remove", "install"])
+        self.assertTrue(Path(call[-1]).is_absolute())
+        self.assertEqual(Path(call[-1]).name, "demo-doc_2.0-1_all.deb")
+        self.assertNotEqual(self.invoke("demo", "--install", "absent"), 0)
+        self.assertNotIn("sudo", self.commands())
+
+    def test_simulation_never_requests_privileges(self):
+        self.assertEqual(self.invoke("demo", "--install", "demo", "--simulate"), 0)
+        self.assertIn("--simulate", self.calls[-1])
+        self.assertIn("--no-remove", self.calls[-1])
+        self.assertNotIn("sudo", self.commands())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX cache permissions")
+    def test_refuse_shared_cache(self):
+        self.root.mkdir()
+        self.root.chmod(0o720)
+        self.assertNotEqual(self.invoke("demo"), 0)
+        self.assertFalse(self.calls)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX symlinks")
+    def test_refuse_redirected_cache(self):
+        self.assertEqual(self.invoke("demo"), 0)
+        entry = next(self.root.iterdir())
+        renamed = entry.with_name("other")
+        entry.rename(renamed)
+        entry.symlink_to(renamed)
+        self.assertNotEqual(self.invoke("demo", "--install", "demo"), 0)
+        self.assertNotIn("sudo", self.commands())
+
+    def test_install_failure_is_reported_and_build_can_be_reused(self):
+        self.failed_tool = "sudo"
+        self.assertNotEqual(self.invoke("demo", "--install", "demo"), 0)
+        self.failed_tool = None
+        self.assertEqual(self.invoke("demo", "--install", "demo", "--simulate"), 0)
+        self.assertNotIn("dpkg-buildpackage", self.commands())
+
+    def test_refuse_root(self):
+        self.uid = 0
+        self.assertNotEqual(self.invoke("demo"), 0)
+        self.assertFalse(self.calls)
+
+    def test_invalid_inputs_never_reach_apt(self):
+        for args in (["a/b"], ["demo@-bad"], ["demo;id"], ["demo", "--jobs", "0"],
+                     ["demo", "--profile", "../bad"], ["demo", "--simulate"],
+                     ["demo", "--install", "x.deb;id"]):
+            with self.subTest(args=args):
+                with self.assertRaises(SystemExit) as error:
+                    self.invoke(*args)
+                self.assertEqual(error.exception.code, 2)
+                self.assertFalse(self.calls)
+
+
+if __name__ == "__main__":
+    unittest.main()
