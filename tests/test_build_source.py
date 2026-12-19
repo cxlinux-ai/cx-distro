@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: BUSL-1.1
 """Offline command-boundary tests. Never run a build, apt or sudo on the test host."""
 import contextlib
+import errno
+import hashlib
 import io
+import json
 import os
 import runpy
 import subprocess
@@ -94,6 +97,51 @@ class BuildTest(unittest.TestCase):
         self.assertEqual(self.invoke("demo"), 0)
         self.assertIn("dpkg-buildpackage", self.commands())
 
+    def test_reproducible_build_timestamp_affects_cache_key(self):
+        for epoch, rebuild in [("1700000000", True), ("1700000000", False), ("1700000001", True)]:
+            with patch.dict(os.environ, {"SOURCE_DATE_EPOCH": epoch}):
+                self.assertEqual(self.invoke("demo"), 0)
+                self.assertEqual("dpkg-buildpackage" in self.commands(), rebuild)
+
+    def simulate_race(self, src, dest):
+        if src.name != "results":
+            os.rename(src, dest)
+            return dest
+        dest.mkdir()
+        winner = dest / "winner_2.0-1_all.deb"
+        winner.write_bytes(b"winner")
+        manifest = {winner.name: hashlib.sha256(b"winner").hexdigest()}
+        (dest / "SHA256.json").write_text(json.dumps(manifest))
+        if self.damage_winner:
+            winner.write_bytes(b"corrupt")
+        raise OSError(errno.ENOTEMPTY, "already published")
+
+    def test_concurrent_publisher_is_verified_and_reused(self):
+        self.damage_winner = False
+        with patch.object(Path, "rename", autospec=True, side_effect=self.simulate_race):
+            self.assertEqual(self.invoke("demo", "--install", "winner", "--simulate"), 0, self.log)
+        self.assertIn("Cache hit", self.log)
+        self.assertEqual(Path(self.calls[-1][-1]).name, "winner_2.0-1_all.deb")
+        self.assertEqual(len(list(self.root.rglob("*.deb"))), 1)
+
+    def test_concurrent_publisher_with_damaged_artifact_stops_installation(self):
+        self.damage_winner = True
+        with patch.object(Path, "rename", autospec=True, side_effect=self.simulate_race):
+            self.assertNotEqual(self.invoke("demo", "--install", "winner"), 0)
+        self.assertIn("Cached artifacts changed", self.log)
+        self.assertNotIn("sudo", self.commands())
+
+    def test_unrelated_publish_failure_is_not_swallowed(self):
+        def fail_publish(src, dest):
+            if src.name == "results":
+                raise PermissionError("cannot publish")
+            os.rename(src, dest)
+
+        with patch.object(Path, "rename", autospec=True, side_effect=fail_publish):
+            self.assertNotEqual(self.invoke("demo", "--install", "demo"), 0)
+        self.assertIn("cannot publish", self.log)
+        self.assertNotIn("sudo", self.commands())
+
     def test_corrupt_or_missing_artifact_never_installed(self):
         self.assertEqual(self.invoke("demo"), 0)
         path = next(self.root.rglob("demo_*.deb"))
@@ -133,11 +181,22 @@ class BuildTest(unittest.TestCase):
     def test_explicit_binary_only(self):
         self.assertEqual(self.invoke("demo", "--install", "demo-doc"), 0)
         call = self.calls[-1]
-        self.assertEqual(call[:-1], ["sudo", "--", "apt-get", "--no-remove", "install"])
+        self.assertEqual(call[:5], ["sudo", "--", "apt-get", "--no-remove", "--with-source"])
+        self.assertEqual(Path(call[5]).name, "demo_2.0-1_all.deb")
+        self.assertEqual(call[6:-1], ["install"])
         self.assertTrue(Path(call[-1]).is_absolute())
         self.assertEqual(Path(call[-1]).name, "demo-doc_2.0-1_all.deb")
         self.assertNotEqual(self.invoke("demo", "--install", "absent"), 0)
         self.assertNotIn("sudo", self.commands())
+
+    def test_siblings_are_candidates_not_install_targets(self):
+        self.binaries = ["demo", "demo-common", "demo-doc"]
+        self.assertEqual(self.invoke("demo", "--install", "demo", "--simulate"), 0)
+        args = self.calls[-1]
+        sources = [Path(args[i + 1]).name for i, value in enumerate(args) if value == "--with-source"]
+        self.assertCountEqual(sources, ["demo-common_2.0-1_all.deb", "demo-doc_2.0-1_all.deb"])
+        targets = args[args.index("install") + 1:]
+        self.assertEqual([Path(p).name for p in targets], ["demo_2.0-1_all.deb"])
 
     def test_simulation_never_requests_privileges(self):
         self.assertEqual(self.invoke("demo", "--install", "demo", "--simulate"), 0)

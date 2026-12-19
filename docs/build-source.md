@@ -39,13 +39,13 @@ python3 apt/scripts/build-source.py hello --jobs 2 --install hello
 hello
 ```
 
-Only an explicit install uses `sudo`. APT resolves runtime dependencies and refuses removals. A missing or ambiguous binary name stops before installation. APT may install a package without a prompt. Run the simulation first and pin the version if it could change between runs.
+Only an explicit install uses `sudo`. APT resolves runtime dependencies and refuses removals. Other verified outputs from this build are provided as trusted local candidates via `--with-source`. For example, if `demo` depends on `demo-common`, APT can install both even when the archive has no matching binary. It will not request an unrelated `demo-doc` package just because it was built. A missing or ambiguous binary name stops before installation. APT may install a package without a prompt. Run the simulation first and pin the version if it could change between runs.
 
 ## Cache and tests
 
-The default cache is `~/.cache/cx/source-builds`. Choose a private, user-owned directory with `--cache-dir PATH`. A cache hit skips compilation after fetching and checking the source. The key includes the source descriptor, architecture, installed package versions and states, jobs, profiles and common build environment flags. Installing packages can therefore invalidate the next build.
+The default cache is `~/.cache/cx/source-builds`. Choose a private, user-owned directory with `--cache-dir PATH`. A cache hit skips compilation after fetching and checking the source. The key includes the source descriptor, architecture, installed package versions and states, jobs, profiles and common build environment flags including `SOURCE_DATE_EPOCH`. Installing packages can therefore invalidate the next build.
 
-Only complete builds enter the cache. If the set of binary files or their SHA-256 digests change, the tool stops. Inspect the entry or select a new cache directory. These checks detect accidental damage. They cannot establish trust in a cache provided by someone else or account for every external change to a build environment.
+Only complete builds enter the cache. Concurrent builds of the same key can reuse the first complete entry after rechecking its contents. If the set of binary files or their SHA-256 digests change, the tool stops. Inspect the entry or select a new cache directory. These checks detect accidental damage. They cannot establish trust in a cache provided by someone else or account for every external change to a build environment.
 
 Run the offline tests without privileges or network access:
 

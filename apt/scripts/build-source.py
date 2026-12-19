@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -60,7 +61,9 @@ def cache_key(dsc, args):
         "jobs": args.jobs,
         "profiles": args.profile,
         "environment": {k: v for k, v in os.environ.items()
-                        if k.startswith("DEB_") or k in {"CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS"}},
+                        if k.startswith("DEB_") or k in {
+                            "CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "SOURCE_DATE_EPOCH",
+                        }},
     }
     return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
 
@@ -92,6 +95,16 @@ def artifacts(folder):
     return {f.name: digest(f) for f in files}
 
 
+def cached_artifacts(dest):
+    if dest.is_symlink() or (dest / "SHA256.json").is_symlink():
+        raise ValueError("Refusing a symlinked cache entry")
+    hashes = artifacts(dest)
+    if hashes != json.loads((dest / "SHA256.json").read_text(encoding="utf-8")):
+        raise ValueError(f"Cached artifacts changed. Review {dest} or use a fresh --cache-dir.")
+    print(f"Cache hit: {dest}")
+    return hashes
+
+
 def build(work, args):
     dsc = fetch(work, args)
     src = work / "source"
@@ -105,14 +118,8 @@ def build(work, args):
         raise
 
     dest = work.parent / cache_key(dsc, args)
-    manifest = "SHA256.json"
-    if dest.is_symlink():
-        raise ValueError("Refusing a symlinked cache entry")
-    if dest.exists():
-        hashes = artifacts(dest)
-        if hashes != json.loads((dest / manifest).read_text(encoding="utf-8")):
-            raise ValueError(f"Cached artifacts changed. Review {dest} or use a fresh --cache-dir.")
-        print(f"Cache hit: {dest}")
+    if dest.is_symlink() or dest.exists():
+        hashes = cached_artifacts(dest)
     else:
         subprocess.run(["dpkg-buildpackage", "--build=binary", "--no-sign",
                         f"--jobs={args.jobs}", *profiles], cwd=src, check=True)
@@ -122,8 +129,14 @@ def build(work, args):
         staging.mkdir(mode=0o700)
         for name in hashes:
             (work / name).rename(staging / name)
-        (staging / manifest).write_text(json.dumps(hashes, indent=2) + "\n", encoding="utf-8")
-        staging.rename(dest)
+        (staging / "SHA256.json").write_text(json.dumps(hashes, indent=2) + "\n", encoding="utf-8")
+        try:
+            staging.rename(dest)
+        except OSError as error:
+            # Another builder may have published this key while we compiled.
+            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST) or not dest.exists():
+                raise
+            hashes = cached_artifacts(dest)
     return [dest / name for name in hashes]
 
 
@@ -131,7 +144,12 @@ def install(files, name, simulate):
     matches = [f for f in files if output("dpkg-deb", "--field", f, "Package") == name]
     if len(matches) != 1:
         raise ValueError(f"Expected one binary named {name}. Review the build outputs above.")
-    command = ["apt-get", "--no-remove", "install", matches[0]]
+    # Expose sibling outputs for dependency resolution without requesting their installation.
+    command = ["apt-get", "--no-remove"]
+    for path in files:
+        if path != matches[0]:
+            command.extend(["--with-source", path])
+    command.extend(["install", matches[0]])
     if simulate:
         command.insert(1, "--simulate")
     else:
