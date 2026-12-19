@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BUSL-1.1
-"""Offline command-boundary tests. Never run a build, apt or sudo on the test host."""
+"""Offline tests. Only the optional Debian resolver test runs APT, always in simulation."""
 import contextlib
 import errno
 import hashlib
@@ -7,6 +7,7 @@ import io
 import json
 import os
 import runpy
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -14,7 +15,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parents[1] / "apt/scripts/build-source.py"
-main = runpy.run_path(str(SCRIPT))["main"]
+tool = runpy.run_path(str(SCRIPT))
+main, install = tool["main"], tool["install"]
 
 
 class BuildTest(unittest.TestCase):
@@ -197,6 +199,53 @@ class BuildTest(unittest.TestCase):
         self.assertCountEqual(sources, ["demo-common_2.0-1_all.deb", "demo-doc_2.0-1_all.deb"])
         targets = args[args.index("install") + 1:]
         self.assertEqual([Path(p).name for p in targets], ["demo_2.0-1_all.deb"])
+
+    @unittest.skipUnless(shutil.which("apt-get") and shutil.which("dpkg-deb"), "Debian tools required")
+    def test_apt_simulation_can_resolve_a_local_only_dependency(self):
+        # Empty status and source lists keep this independent of installed packages and archives.
+        self.root.mkdir()
+        config = self.root / "apt.conf"
+        status = self.root / "status"
+        status.touch()
+        (self.root / "lists").mkdir()
+        config.write_text(
+            f'Dir::State::status "{status}";\nDir::State::lists "{self.root / "lists"}";\n'
+            'Dir::Etc::sourcelist "-";\nDir::Etc::sourceparts "-";\n'
+            'Dir::Cache::pkgcache "";\nDir::Cache::srcpkgcache "";\n'
+        )
+        files = []
+        for name in ("cx-test-demo", "cx-test-common", "cx-test-extra"):
+            control = self.root / name / "DEBIAN/control"
+            control.parent.mkdir(parents=True)
+            control.write_text(
+                f"Package: {name}\nArchitecture: all\nVersion: 1\nDescription: Local fixture\n"
+                "Maintainer: Tests <test@example.invalid>\n"
+                + ("Depends: cx-test-common (= 1)\n" if name == "cx-test-demo" else "")
+            )
+            files.append(self.root / f"{name}_1_all.deb")
+            subprocess.run(["dpkg-deb", "--build", "--root-owner-group", control.parents[1], files[-1]],
+                           check=True, stdout=subprocess.DEVNULL)
+
+        run = subprocess.run
+        plans = []
+
+        def simulate(command, **kwargs):
+            if command[0] == "dpkg-deb":
+                return run(command, **kwargs)
+            self.assertEqual(command[0], "apt-get")
+            self.assertIn("--simulate", command)
+            result = run(command, capture_output=True, text=True, **kwargs)
+            plans.append(result.stdout)
+            return result
+
+        with patch.dict(os.environ, {"APT_CONFIG": str(config), "LC_ALL": "C"}), \
+                patch("subprocess.run", side_effect=simulate):
+            with self.assertRaises(subprocess.CalledProcessError):
+                install(files[:1], "cx-test-demo", True)
+            install(files, "cx-test-demo", True)
+        self.assertIn("Inst cx-test-common ", plans[0])
+        self.assertIn("Inst cx-test-demo ", plans[0])
+        self.assertNotIn("Inst cx-test-extra ", plans[0])
 
     def test_simulation_never_requests_privileges(self):
         self.assertEqual(self.invoke("demo", "--install", "demo", "--simulate"), 0)

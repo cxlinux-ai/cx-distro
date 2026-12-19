@@ -47,7 +47,7 @@ The default cache is `~/.cache/cx/source-builds`. Choose a private, user-owned d
 
 Only complete builds enter the cache. Concurrent builds of the same key can reuse the first complete entry after rechecking its contents. If the set of binary files or their SHA-256 digests change, the tool stops. Inspect the entry or select a new cache directory. These checks detect accidental damage. They cannot establish trust in a cache provided by someone else or account for every external change to a build environment.
 
-Run the offline tests without privileges or network access:
+Run the offline tests without privileges or network access. When Debian tools are available, a resolver test creates three tiny fixture packages with no scripts. It uses an empty package database and only runs APT in simulation mode.
 
 ```sh
 python3 tests/test_build_source.py
