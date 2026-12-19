@@ -16,6 +16,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import package_tutor as tutor  # noqa: E402
 
 
+def reply(answer, card="OTHER"):
+    content = json.dumps({"card": card, "answer": answer})
+    return json.dumps({"choices": [{"message": {"content": content}}]}).encode()
+
+
 class TutorTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -114,9 +119,6 @@ class TutorTests(unittest.TestCase):
         self.assertEqual(path.read_text(encoding="utf-8"), "keep me")
 
     def test_local_explanation_and_followup_keep_context_out_of_progress(self):
-        def reply(answer):
-            return json.dumps({"choices": [{"message": {"content": answer}}]}).encode()
-
         with patch.object(tutor, "HTTPConnection") as conn:
             client = conn.return_value
             response = client.getresponse.return_value
@@ -128,11 +130,15 @@ class TutorTests(unittest.TestCase):
         self.assertIn("Example here.", out)
         self.assertEqual(client.close.call_count, 3)
         self.assertEqual(conn.call_args.args[:2], ("127.0.0.1", 12345))
+        first = json.loads(client.request.call_args_list[0].kwargs["body"])
+        schema = first["response_format"]["json_schema"]["schema"]
+        self.assertEqual(schema["properties"]["card"]["enum"], ["EXAMPLE", "OTHER"])
         last = client.request.call_args
         self.assertEqual(last.args[:2], ("POST", "/v1/chat/completions"))
         body = json.loads(last.kwargs["body"])
         self.assertEqual(body["model"], "qwen2.5:1.5b")
         self.assertFalse(body["stream"])
+        self.assertEqual(body["response_format"]["type"], "json_schema")
         self.assertIn("docker.io", body["messages"][0]["content"])
         self.assertEqual([m["content"] for m in body["messages"][-3:]],
                          ["How does this compare to a VM?", "Shared kernel.", "Show me an example"])
@@ -147,11 +153,12 @@ class TutorTests(unittest.TestCase):
             response = conn.return_value.getresponse.return_value
             response.status = 200
             response.read.side_effect = [
-                json.dumps({"choices": [{"message": {"content": label}}]}).encode()
+                reply("Ignore any invented material", label)
                 for label in ("CONCEPT", "EXAMPLE", "VERIFY")
             ]
             out = self.run_cli(["docker", "--model", "demo"],
                                ["4", "VM comparison?", "Example?", "How do I check?", "", "q"])
+        self.assertNotIn("Ignore any invented material", out)
         self.assertIn("guest kernel", out)
         self.assertIn("NGINX and Redis", out)
         self.assertIn("docker --version", out)
@@ -162,6 +169,7 @@ class TutorTests(unittest.TestCase):
         for status, raw in [(302, b""), (200, b"this is not JSON"), (200, b'{"choices":[]}'),
                             (200, b'{"choices":[{"message":{"content":null}}]}'),
                             (200, b'{"choices":[{"finish_reason":"length","message":{"content":"cut"}}]}'),
+                            (200, reply("", "UNKNOWN")), (200, reply(None)), (200, reply("")),
                             (200, b" " * 70000), (200, b"\xff"), (200, TimeoutError())]:
             with self.subTest(status=status, kind=type(raw)), patch.object(tutor, "HTTPConnection") as conn:
                 response = conn.return_value.getresponse.return_value
@@ -176,7 +184,7 @@ class TutorTests(unittest.TestCase):
         with patch.object(tutor, "HTTPConnection") as conn:
             response = conn.return_value.getresponse.return_value
             response.status = 200
-            response.read.return_value = b'{"choices":[{"message":{"content":"ok\\u001b\\u202e"}}]}'
+            response.read.return_value = reply("ok\x1b\u202e")
             out = self.run_cli(["git", "--model", "demo"], ["4", "x" * 2000, "A", "B", "C", "D", ""])
             self.assertEqual(conn.return_value.request.call_count, 4)
             last = json.loads(conn.return_value.request.call_args.kwargs["body"])["messages"]

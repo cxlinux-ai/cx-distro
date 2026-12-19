@@ -94,21 +94,17 @@ def open_progress(no_save):
     return sqlite3.connect(folder / "progress.sqlite3")
 
 
-def explain(model, port, package, lesson, question, history):
+def complete(model, port, instructions, conversation, labels):
     # Use only the loopback endpoint. Do not follow redirects or use proxy settings.
-    # Let the model select a precise lesson answer when one fits the conversation.
-    cards = {"CONCEPT": lesson.concept, "EXAMPLE": lesson.example, "PRACTICE": lesson.practice,
-             "VERIFY": f"Check with: {lesson.verify}"}
-    system = (
-        f"You teach beginners about {package} on Debian. If a lesson card answers the question, "
-        "respond with only its uppercase label. For an example use EXAMPLE. "
-        "For other questions give a direct answer in one to three sentences. "
-        "If unsure, say so. Never claim to run commands or solicit secrets.\n"
-        + "\n".join(f"{label}: {text}" for label, text in cards.items())
-    )
-    turn = {"role": "user", "content": question}
-    payload = {"model": model, "stream": False, "max_tokens": 256, "temperature": 0.2,
-               "messages": [{"role": "system", "content": system}, *history, turn]}
+    schema = {
+        "type": "object", "additionalProperties": False, "required": ["card", "answer"],
+        "properties": {"card": {"type": "string", "enum": [*labels, "OTHER"]},
+                       "answer": {"type": "string"}},
+    }
+    payload = {"model": model, "stream": False, "max_tokens": 256, "temperature": 0,
+               "response_format": {"type": "json_schema", "json_schema": {
+                   "name": "tutor_reply", "strict": True, "schema": schema}},
+               "messages": [{"role": "system", "content": instructions}, *conversation]}
     client = HTTPConnection("127.0.0.1", port, timeout=30)
     try:
         client.request("POST", "/v1/chat/completions", body=json.dumps(payload).encode(),
@@ -125,14 +121,40 @@ def explain(model, port, package, lesson, question, history):
         answer = choice["message"]["content"]
         if not isinstance(answer, str) or len(answer) > 2000 or not clean(answer):
             raise ValueError("invalid answer")
-        answer = clean(answer)
-        answer = cards.get(answer, answer)
+        return json.loads(answer)
+    finally:
+        client.close()
+
+
+def explain(model, port, package, lesson, question, history, *, example=False):
+    # Route covered questions to stable lesson material before attempting free-form generation.
+    cards = {"CONCEPT": lesson.concept, "EXAMPLE": lesson.example, "PRACTICE": lesson.practice,
+             "VERIFY": f"Check with: {lesson.verify}"}
+    reference = "\n".join(f"{label}: {text}" for label, text in cards.items())
+    instructions = (
+        f"Teach a beginner about {package} on Debian. Return JSON with card and answer. "
+        "If a lesson card answers the question, select that card and leave answer empty. "
+        "For a concrete example select EXAMPLE. For other questions select OTHER and write "
+        "a direct answer in one to three sentences. If unsure, say so. Never claim to run "
+        "commands or solicit secrets.\n" + reference
+    )
+    turn = {"role": "user", "content": question}
+    try:
+        # Concepts and best practices are already visible when asking for the guided example.
+        allowed = {"EXAMPLE": lesson.example} if example else cards
+        result = complete(model, port, instructions, [*history, turn], allowed)
+        if result["card"] == "OTHER":
+            answer = result["answer"]
+            if not isinstance(answer, str) or not clean(answer):
+                raise ValueError("missing answer")
+            answer = clean(answer)
+            print("Tutor (AI, verify before use):", answer)
+        else:
+            answer = allowed[result["card"]]
+            print("Tutor (lesson):", answer)
     except (OSError, HTTPException, ValueError, KeyError, IndexError, TypeError, RecursionError):
         print("Model unavailable. Check the local server and model name or use the offline lesson.")
         return
-    finally:
-        client.close()
-    print("Tutor (AI, verify before use):", answer)
     history.extend([turn, {"role": "assistant", "content": answer}])
     del history[:-4]  # Retain at most two exchanges, only for this session.
 
@@ -194,7 +216,8 @@ def teach(db, args, lesson):
         if choice == "1":
             print(lesson.concept, lesson.practice)
             if args.model:
-                explain(args.model, args.port, package, lesson, "Explain this with a concrete use case.", history)
+                explain(args.model, args.port, package, lesson, "Show me a concrete example.",
+                        history, example=True)
             with db:
                 db.execute("UPDATE progress_v1 SET concepts=1 WHERE package=?", (package,))
         elif choice == "2":

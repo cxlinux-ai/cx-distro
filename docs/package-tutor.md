@@ -31,10 +31,12 @@ python3 tools/package_tutor.py docker --model tutor-test --port 8080 --no-save
 
 Select **1** for an AI-guided example or **4** for a conversation. Try asking “What is the difference between Docker containers and virtual machines?” followed by “Show me an example comparing the two in one sentence.”
 
-- The model can select a built-in explanation, example, practice tip or verification command. For questions outside those cards it can also write a free-form answer.
+- The model first selects a built-in explanation, example, practice tip or verification command. Answers labelled `lesson` use that exact course material. When no card matches, the response includes a free-form answer marked `AI`. A model can pick an irrelevant card or generate incorrect advice.
 - With `--model`, these actions send the package name, lesson text, current question and up to two previous exchanges to `http://127.0.0.1:11434/v1/chat/completions` by default. Use `--port` to change the port. The tutor never saves the chat. Check your server's own logging and routing policies and keep secrets out of questions.
-- Use a chat model that returns a short text answer within 256 output tokens. Server errors, incomplete replies and timeouts leave the offline material available. A reachable model can still get facts wrong. Verify any advice before you act on it. AI answers do not affect scores.
+- Use a server supporting OpenAI-compatible JSON schema responses and a model that can produce a short answer within 256 output tokens. Server errors, incomplete replies and timeouts leave the offline material available. A reachable model can still get facts wrong. Verify any advice before you act on it. AI answers do not affect scores.
 - Without `--model` the tutor makes no model requests. It requires no API key.
+
+A useful check for free-form answers is to ask what Dockerfile `COPY` does. Small models may describe only the common case of adding files from your project. Check the [Dockerfile reference](https://docs.docker.com/reference/dockerfile/#copy) for the exact build context and `--from` rules.
 
 ## Run the tests
 
