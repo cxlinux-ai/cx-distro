@@ -1,6 +1,6 @@
 # Recover an APT install
 
-Use `apt/scripts/recover-install.py` on a dedicated Debian test system with Python 3.10+, APT and dpkg. It handles **new packages only**. Use a disposable machine or take a system snapshot first. Do not run other package managers concurrently.
+Use `apt/scripts/recover-install.py` on a dedicated Debian test system with Python 3.10+, apt-get, apt-cache and dpkg. It handles **new packages only**. Use a disposable machine or take a system snapshot first. Do not run other package managers concurrently.
 
 ## Preview, then apply
 
@@ -24,13 +24,26 @@ sudo python3 apt/scripts/recover-install.py hello --apply --fallback /etc/apt/ba
 
 | Symptom | Response |
 | --- | --- |
-| Missing candidate or unsatisfied dependencies | Fetch fresh lists and ask APT to solve the full plan again. |
+| One uninstalled dependency with an exact version | Check the selected package metadata and APT policy, then simulate one plan with both versions pinned. |
+| Missing candidate or other unsatisfied dependencies | Fetch fresh lists and ask APT to solve the full plan again. |
 | Network failure or hash mismatch | Discard partial downloads and retry with fresh lists and a clean archive directory. |
-| Second recoverable failure | If supplied, try the alternate sources alone in a third workspace. |
+| Recoverable failure after refreshing | If supplied, try the alternate sources alone in a fresh workspace. |
 | Trust failure, lock, insufficient space or unknown error | Stop. Check the archive signatures, lock holder or available storage before retrying. |
 | A maintainer script, package install or final audit fails | Compare dpkg state with the baseline. Never rerun the failing installation automatically. |
 
-Each strategy runs at most once. Refreshes use separate lists and do not replace the system's package lists. After a recoverable failure using existing lists, an empty `/var/lib/cx-install-recovery/NAME.refresh` marker makes attempts for this package start with a refresh for the next 24 hours. Removing that package's marker restores the original order. No credentials, source URLs or raw command output go into this state.
+Each list strategy runs at most once. Refreshes use separate directories and leave system lists in place.
+
+### A version conflict
+
+Suppose a fresh install of `demo` requires `helper (= 1.0)`, but APT selects 2.0. If the simulation reports one unmet dependency, the tool checks the selected version of `demo` with `apt-cache show`. It only retries when that exact dependency appears as an unconditional `Depends` entry, the package is new and APT policy lists version 1.0 with positive priority. It pins both packages for a single new simulation, checks the entire plan and keeps them together through download, validation and installation. The explicit dependency may be marked as manually installed by APT.
+
+This also works in preview. The resolver never takes a version from an error message. It leaves alternatives, multiple failures, architecture-qualified names and changes to installed packages to the normal recovery checks. It never runs an independent repair install.
+
+### How previous failures affect a new run
+
+With `--apply`, each failed attempt atomically replaces the package's last failure category in `/var/lib/cx-install-recovery/NAME.refresh`. Only fixed categories are written. No credentials, repository addresses, versions or free-form log text are stored.
+
+For 24 hours, a dependency failure starts a new attempt with fresh lists. A download or checksum failure also requests uncached HTTP and HTTPS responses. Other categories do not change the order. The advice never selects a new source, relaxes trust or causes a second mutating attempt. A later success does not erase the warning about stale system lists. Remove the package's record to restore the default order.
 
 ## Rollback boundaries
 

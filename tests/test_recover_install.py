@@ -13,6 +13,7 @@ from unittest.mock import patch
 SCRIPT = Path(__file__).resolve().parents[1] / "apt/scripts/recover-install.py"
 main = runpy.run_path(str(SCRIPT))["main"]
 BASE = "base\tamd64\t1\tinstalled\n"
+UNMET = "The following packages have unmet dependencies:\n demo : Depends: extra (= 2) but 3 is to be installed\n"
 PLAN = "Inst extra (2 local [all])\nInst demo (1.2 local [amd64])\nConf extra (2 local [all])\n"
 EXTRA = "extra\tall\t2\tinstalled\n"
 DEMO = "demo\tamd64\t1.2\tinstalled\n"
@@ -32,6 +33,8 @@ class RecoveryTests(unittest.TestCase):
         self.db = BASE
         self.plan = PLAN
         self.errors = {}
+        self.metadata = "Package: demo\nVersion: 1.2\nDepends: liba,\n extra (= 2)\n"
+        self.policy = "extra:\n  Candidate: 3\n  Version table:\n     3 500\n     2 500\n"
         self.partial = None
         self.change_during_fetch = False
         self.commands = []
@@ -45,6 +48,14 @@ class RecoveryTests(unittest.TestCase):
             phase, text = "status", self.db
         elif cmd[0] == "dpkg" and "--audit" in cmd:
             phase, text = "audit", self.audit
+        elif cmd[0] == "apt-cache":
+            if "show" in cmd:
+                self.assertIn("--no-all-versions", cmd)
+                self.assertIn(cmd[-1], ("demo", "demo=1.2"))
+                phase, text = "metadata", self.metadata
+            else:
+                self.assertEqual(cmd[-2:], ["policy", "extra"])
+                phase, text = "policy", self.policy
         elif cmd[0] == "apt-get":
             self.assertNotIn("--allow-unauthenticated", cmd)
             for arg in cmd:
@@ -134,6 +145,110 @@ class RecoveryTests(unittest.TestCase):
         self.db = BASE
         self.assertEqual(self.invoke("demo", "--apply"), 0)
         self.assertLess(self.phases.index("update"), self.phases.index("plan"))
+
+    def test_exact_dependency_repair_keeps_a_single_mutating_plan(self):
+        self.errors["plan"] = [UNMET]
+        self.assertEqual(self.invoke("demo", "--apply"), 0, self.log)
+        self.assertEqual(self.phases.count("metadata"), 1)
+        self.assertEqual(self.phases.count("policy"), 1)
+        self.assertEqual(self.phases.count("apply"), 1)
+        self.assertNotIn("update", self.phases)
+        self.assertIn("Unmet dependency: extra", self.log)
+        requests = [cmd[cmd.index("install")+1:] for _, cmd in self.commands if "install" in cmd]
+        self.assertEqual(requests, [["demo"]] + [["demo=1.2", "extra=2"]] * 4)
+
+    def test_dependency_repair_can_be_previewed_without_state(self):
+        self.uid = 1000
+        self.errors["plan"] = [UNMET]
+        self.assertEqual(self.invoke("demo=1.2"), 0, self.log)
+        self.assertFalse(self.state.exists())
+        self.assertNotIn("apply", self.phases)
+        self.assertNotIn("fetch", self.phases)
+        self.assertEqual(self.phases.count("plan"), 2)
+
+    def test_dependency_must_be_unique_required_exact_and_permitted(self):
+        valid = self.metadata
+        for record in (valid.replace("extra (= 2)", "extra (>= 2)"),
+                       valid.replace("extra (= 2)", "extra (= 2) | other"),
+                       valid.replace("Depends:", "Suggests:"),
+                       valid.replace("Package: demo", "Package: unrelated"),
+                       valid.replace("Version: 1.2", "Version: 2"),
+                       valid.replace("Version: 1.2", "Version: unknown"),
+                       valid + "\n" + valid):
+            with self.subTest(record=record):
+                self.metadata = record
+                self.errors["plan"] = [UNMET]
+                self.assertNotEqual(self.invoke("demo=1.2"), 0)
+                self.assertEqual(self.phases.count("plan"), 1)
+                self.assertNotIn("policy", self.phases)
+        self.metadata = valid
+        for priority in ("0", "-1"):
+            self.policy = f"extra:\n  Version table:\n     2 {priority}\n"
+            self.errors["plan"] = [UNMET]
+            self.assertNotEqual(self.invoke("demo=1.2"), 0)
+            self.assertIn("policy", self.phases)
+            self.assertEqual(self.phases.count("plan"), 1)
+
+    def test_no_dependency_repair_from_existing_multiple_or_unrelated_names(self):
+        for reason in (UNMET.replace("extra", "base"), UNMET.replace("extra", "demo"),
+                       UNMET + "  Depends: something-else\n", UNMET.replace("extra", "extra:arm64")):
+            self.errors["plan"] = [reason]
+            self.assertNotEqual(self.invoke("demo"), 0)
+            self.assertNotIn("metadata", self.phases)
+        self.errors["plan"] = [UNMET.replace("extra", "unknown")]
+        self.assertNotEqual(self.invoke("demo"), 0)
+        self.assertNotIn("policy", self.phases)
+        self.assertEqual(self.phases.count("plan"), 1)
+
+    def test_dependency_repair_is_bounded_and_rechecks_both_versions(self):
+        self.errors["plan"] = [UNMET, UNMET]
+        self.assertNotEqual(self.invoke("demo"), 0)
+        self.assertEqual(self.phases.count("plan"), 2)
+        self.errors["plan"] = [UNMET]
+        self.plan = PLAN.replace("extra (2", "extra (3")
+        self.assertNotEqual(self.invoke("demo", "--apply"), 0)
+        self.assertNotIn("fetch", self.phases)
+        self.assertNotIn("apply", self.phases)
+
+    def test_repaired_plan_rollback_verifies_both_packages(self):
+        self.errors["plan"] = [UNMET]
+        self.errors["apply"] = ["post-installation script failed"]
+        self.assertNotEqual(self.invoke("demo", "--apply"), 0)
+        self.assertEqual(self.phases.count("apply"), 1)
+        cmd = next(cmd for phase, cmd in self.commands if phase == "undo")
+        self.assertEqual(cmd[-2:], ["demo", "extra"])
+        self.assertEqual(self.db, BASE)
+        self.assertEqual((self.state / "demo.refresh").read_text().strip(), "package maintainer script failed")
+
+    def test_failure_category_changes_cache_policy_without_persisting_urls(self):
+        self.errors["fetch"] = ["Hash Sum mismatch for https://example.test/file"] * 2
+        self.assertNotEqual(self.invoke("demo", "--apply"), 0)
+        marker = self.state / "demo.refresh"
+        self.assertEqual(marker.read_bytes(), b"checksum\n")
+        self.assertEqual(self.invoke("demo", "--apply"), 0)
+        self.assertLess(self.phases.index("update"), self.phases.index("plan"))
+        self.assertIn("Acquire::https::No-Cache=true", next(c for phase, c in self.commands if phase == "update"))
+        self.db = BASE
+        self.errors["plan"] = ["Unmet dependencies"]
+        self.assertNotEqual(self.invoke("demo", "--apply"), 0)
+        self.assertEqual(self.phases.count("plan"), 1)
+        self.assertEqual(marker.read_bytes(), b"dependencies\n")
+        self.assertEqual(self.invoke("demo", "--apply"), 0)
+        self.assertLess(self.phases.index("update"), self.phases.index("plan"))
+        self.assertNotIn("Acquire::https::No-Cache=true", next(c for phase, c in self.commands if phase == "update"))
+
+    def test_history_does_not_relax_trust_or_skip_the_primary_on_unknown_content(self):
+        self.errors["fetch"] = ["Signature invalid for https://example.test/file"]
+        self.assertNotEqual(self.invoke("demo", "--apply"), 0)
+        marker = self.state / "demo.refresh"
+        self.assertEqual(marker.read_bytes(), b"trust\n")
+        for content in (b"trust", b"unsupported", b"\xff", b""):
+            marker.write_bytes(content)
+            self.errors["fetch"] = ["NO_PUBKEY"]
+            self.assertNotEqual(self.invoke("demo", "--apply", "--fallback", str(self.mirror)), 0)
+            self.assertNotIn("update", self.phases)
+            self.assertEqual(self.phases.count("fetch"), 1)
+            self.assertNotIn("apply", self.phases)
 
     def test_checksum_retries_use_clean_archives_then_supplied_mirror(self):
         self.errors["fetch"] = ["Hash Sum mismatch"] * 2
