@@ -95,6 +95,10 @@ def restore(path, saved, observed):
     temp = Path(name)
     try:
         with os.fdopen(fd, "wb") as stream:
+            # A parent directory's default ACL can be inherited even by mkstemp.
+            # Reject it before writing data or widening the ACL mask via fchmod.
+            if os.listxattr(fd):
+                raise ValueError(f"staged file inherited extended attributes: {path}")
             stream.write(saved.body)
             stream.flush()
             os.fchown(stream.fileno(), -1, saved.gid)
@@ -108,7 +112,7 @@ def restore(path, saved, observed):
             os.replace(temp, path)
     finally:
         temp.unlink(missing_ok=True)
-    if inspect_file(path) != saved:
+    if inspect_file(path) != saved or os.listxattr(path):
         raise ValueError(f"restore verification failed: {path}")
 
 

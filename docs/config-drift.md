@@ -80,8 +80,10 @@ repairs. The final recheck and rename are separate operations. This is
 for ordinary configuration management in trusted directories, with no
 protection against hostile filesystem changes. Symlinks, hard links and
 special files are rejected. Extended attributes are unsupported at
-capture and block replacement. Ownership changes and special permission
-bits require manual review before repair. Use a local filesystem that
+capture and block replacement. Restore also refuses a staged file with
+inherited attributes (including an access ACL inherited from a directory)
+before writing any saved contents. Ownership changes and special
+permission bits require manual review before repair. Use a local filesystem that
 supports Unix permissions, hard links and SQLite locking.
 
 Run the tests with `python3 tests/test_config_drift.py`.

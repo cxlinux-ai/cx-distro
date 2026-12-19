@@ -148,6 +148,35 @@ class DriftTests(unittest.TestCase):
         self.assertEqual(self.file.read_text(), "new edit")
         self.assertEqual(set(self.root.iterdir()), {self.file, self.store})
 
+    def test_inherited_attributes_block_restore_before_chmod(self):
+        self.cli("capture", "prod", self.file)
+        self.file.write_text("local edit")
+
+        def inherited(target):
+            return ["system.posix_acl_access"] if isinstance(target, int) else []
+
+        for missing in (False, True):
+            if missing:
+                self.file.unlink()
+            with self.subTest(missing=missing), patch.object(os, "listxattr", side_effect=inherited), \
+                    patch.object(os, "fchmod") as chmod:
+                before = set(self.root.iterdir())
+                output = self.cli("check", "prod", "--restore", expected=2)
+                self.assertIn("inherited extended attributes", output)
+                chmod.assert_not_called()
+                self.assertEqual(set(self.root.iterdir()), before)
+                if not missing:
+                    self.assertEqual(self.file.read_text(), "local edit")
+        self.assertNotIn("restored", self.cli("history", "prod"))
+
+    def test_attributes_in_final_verification_are_not_success(self):
+        self.cli("capture", "prod", self.file)
+        self.file.unlink()
+        with patch.object(os, "listxattr", side_effect=[[], ["user.extra"]]):
+            output = self.cli("check", "prod", "--restore", expected=2)
+        self.assertIn("verification failed", output)
+        self.assertNotIn("restored", self.cli("history", "prod"))
+
     def test_bad_permissions_and_metadata(self):
         self.cli("capture", "prod", self.file)
         self.file.write_text("manual edit")
