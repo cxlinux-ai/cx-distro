@@ -12,11 +12,11 @@ import stat
 import subprocess
 import sys
 import time
-from tempfile import TemporaryDirectory
+from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 NAME = r"[a-z0-9][a-z0-9.+-]*[a-z0-9]"
 VERSION = r"[0-9][0-9a-zA-Z.+:~-]*"
-INSTALL = ["--no-upgrade", "--no-remove", "--no-install-recommends"]
+INSTALL = ["--no-upgrade", "--no-remove", "--no-install-recommends", "-o", "APT::Install-Suggests=false"]
 RETRYABLE = {"checksum", "download", "dependencies"}
 
 
@@ -25,9 +25,12 @@ class Failure(Exception):
 
 
 def diagnose(log):
-    log = log.lower()
+    # Package names and mirror URIs (e.g. ca-certificates) are not trust diagnostics.
+    log = re.sub(r"\b[a-z][a-z0-9+.-]*:/\S+", "", log.lower())
+    if re.search(r"(?<![\w.+-])certificates?\b", log):
+        return "trust"
     for kind, hints in (
-        ("trust", ("not signed", "signature", "no_pubkey", "unauthenticated", "certificate")),
+        ("trust", ("not signed", "signature", "no_pubkey", "unauthenticated")),
         ("lock", ("could not get lock", "unable to acquire", "is locked")),
         ("space", ("no space left", "not enough free space")),
         ("package maintainer script failed", ("post-installation script", "pre-installation script",
@@ -61,8 +64,20 @@ def snapshot():
     return records
 
 
+def install_command(options, mode, target):
+    # APT merges lists from config files. Empty -o assignments do not remove inherited entries.
+    with NamedTemporaryFile(mode="w", encoding="ascii", suffix=".conf") as policy:
+        policy.write("#clear APT::Install-Recommends-Sections;\n")
+        if mode == "--simulate":
+            # APT can run this hook even on a no-change simulation of a virtual package.
+            policy.write("#clear APT::Install::Post-Invoke-Success;\n")
+        policy.flush()
+        confirm = [] if mode == "--simulate" else ["-y"]
+        return run("apt-get", "-c", policy.name, *options, *INSTALL, mode, *confirm, "install", target)
+
+
 def preview(options, request, before):
-    log = run("apt-get", *options, *INSTALL, "--simulate", "install", request)
+    log = install_command(options, "--simulate", request)
     plan = {}
     existing = {name for name, _ in before}
     for line in log.splitlines():
@@ -117,7 +132,7 @@ def apply(options, target, before, plan):
         raise Failure("state changed during download")
     # Never retry the mutating command. A failing maintainer script can have side effects.
     try:
-        run("apt-get", *options, *INSTALL, "--no-download", "-y", "install", target)
+        install_command(options, "--no-download", target)
         new = additions(before, snapshot(), plan)
         if new != dict.fromkeys(plan, "installed") or run("dpkg", "--audit").strip():
             raise Failure("installation did not validate")
@@ -129,12 +144,14 @@ def apply(options, target, before, plan):
 def stage(directory, strategy, fallback, request, before):
     archives = directory / "archives"
     archives.mkdir()
+    archives.chmod(0o711)  # _apt needs traversal even when the caller sets umask 077.
     options = ["-o", f"Dir::Cache::archives={archives}", "-o", "Dir::Cache::pkgcache=",
                "-o", "Dir::Cache::srcpkgcache=", "-o", "Acquire::Retries=0",
                "-o", "Acquire::http::Timeout=20", "-o", "Acquire::https::Timeout=20"]
     if strategy != "cached":
         lists = directory / "lists"
         lists.mkdir()
+        lists.chmod(0o711)
         options += ["-o", f"Dir::State::lists={lists}"]
         if strategy == "fallback":
             suffix, content = fallback
@@ -147,7 +164,7 @@ def stage(directory, strategy, fallback, request, before):
     plan = preview(options, request, before)
     name = request.partition("=")[0]
     target = f"{name}={plan[name]}"
-    run("apt-get", *options, *INSTALL, "--download-only", "-y", "install", target)
+    install_command(options, "--download-only", target)
     return options, target, plan
 
 
@@ -207,7 +224,7 @@ def recover(args, before, state_dir):
                             check_owned(marker.lstat())
                             os.utime(marker, follow_symlinks=False)
                         else:
-                            marker.touch(exist_ok=False)
+                            marker.touch(mode=0o600, exist_ok=False)
                     continue
                 apply(opts, target, before, plan)
                 print(f"Verified {target} using {strategy} package lists.")

@@ -26,6 +26,7 @@ class RecoveryTests(unittest.TestCase):
         self.state = Path(tmp.name) / "state"
         self.mirror = Path(tmp.name) / "backup.list"
         self.mirror.write_text("deb https://mirror.example.invalid/debian stable main\n")
+        self.mirror.chmod(0o600)
         self.uid = 0
         self.audit = ""
         self.db = BASE
@@ -46,6 +47,10 @@ class RecoveryTests(unittest.TestCase):
             phase, text = "audit", self.audit
         elif cmd[0] == "apt-get":
             self.assertNotIn("--allow-unauthenticated", cmd)
+            for arg in cmd:
+                if arg.startswith(("Dir::Cache::archives=", "Dir::State::lists=")):
+                    directory = Path(arg.split("=", 1)[1])
+                    self.assertEqual(directory.stat().st_mode & 0o777, 0o711)
             if "update" in cmd:
                 phase = "update"
                 for arg in cmd:
@@ -56,6 +61,11 @@ class RecoveryTests(unittest.TestCase):
                 self.assertIn("--error-on=any", cmd)
                 self.assertTrue(any("Dir::State::lists=" in item for item in cmd))
             else:
+                self.assertIn("--no-install-recommends", cmd)
+                self.assertIn("APT::Install-Suggests=false", cmd)
+                policy = Path(cmd[cmd.index("-c") + 1]).read_text()
+                self.assertIn("#clear APT::Install-Recommends-Sections;", policy)
+                self.assertEqual("#clear APT::Install::Post-Invoke-Success;" in policy, "--simulate" in cmd)
                 self.assertIn("--no-remove", cmd)
                 self.assertIn("--no-upgrade", cmd)
                 if "--simulate" in cmd:
@@ -134,6 +144,36 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(any(Path(c.split("=", 1)[1]).exists() for c in caches))
         self.assertTrue(any(arg.endswith("/alternative.list") for arg in attempts[-1]))
         self.assertEqual(self.phases.count("apply"), 1)
+
+    def test_uri_or_package_name_is_not_a_trust_diagnostic(self):
+        self.errors["fetch"] = [
+            "Get:1 https://mirror.test stable/main all ca-certificates\n"
+            "E: Failed to fetch https://certificates.test/ca-certificates_1.deb  404 Not Found",
+        ]
+        self.assertEqual(self.invoke("demo", "--apply"), 0, self.log)
+        self.assertIn("Failed at cached: download", self.log)
+        self.assertEqual(self.phases.count("fetch"), 2)
+        self.assertNotIn("mirror.test", self.log)
+
+    def test_real_trust_diagnostics_outrank_retryable_fetch_errors(self):
+        for reason in ("Certificate verification failed", "bad signature", "NO_PUBKEY", "Invalid certificates"):
+            with self.subTest(reason=reason):
+                self.errors["fetch"] = [f"E: Failed to fetch https://test.invalid/pkg  {reason}"]
+                self.assertNotEqual(self.invoke("demo", "--apply"), 0)
+                self.assertIn("Install stopped: trust", self.log)
+                self.assertNotIn("update", self.phases)
+
+    def test_marker_and_directories_with_different_umasks(self):
+        previous = os.umask(0o002)
+        try:
+            self.errors["plan"] = ["Unmet dependencies"] * 2
+            self.assertNotEqual(self.invoke("demo", "--apply"), 0)
+            self.assertEqual((self.state / "demo.refresh").stat().st_mode & 0o777, 0o600)
+            os.umask(0o077)
+            self.assertEqual(self.invoke("demo", "--apply"), 0, self.log)
+            self.assertLess(self.phases.index("update"), self.phases.index("plan"))
+        finally:
+            os.umask(previous)
 
     def test_exhausted_network_retries_never_install(self):
         self.errors["fetch"] = ["Failed to fetch https://user:secret@example.test/private"] * 4
@@ -236,13 +276,14 @@ class RecoveryTests(unittest.TestCase):
                              (".list", b"deb [allow-weak=1] https://example.test testing main\n")):
             path = self.mirror.with_suffix(suffix)
             path.write_bytes(data)
+            path.chmod(0o600)
             self.assertNotEqual(self.invoke("demo", "--apply", "--fallback", str(path)), 0)
             self.assertNotIn("plan", self.phases)
 
     def test_expired_marker_tries_cached_lists_and_can_be_renewed(self):
-        self.state.mkdir()
+        self.state.mkdir(mode=0o700)
         marker = self.state / "demo.refresh"
-        marker.touch()
+        marker.touch(mode=0o600)
         os.utime(marker, (1, 1))
         self.errors["plan"] = ["E: Unmet dependencies"]
         self.assertEqual(self.invoke("demo", "--apply"), 0, self.log)

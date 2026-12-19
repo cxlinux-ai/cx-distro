@@ -10,9 +10,9 @@ python3 apt/scripts/recover-install.py hello
 sudo python3 apt/scripts/recover-install.py hello=2.10-3 --apply
 ```
 
-The default command reads the package database and simulates installation using the existing lists. It does not download packages, elevate privileges or write learning state. A stale cache can cause a preview to fail. Review the package and sources before applying.
+The default command reads the package database and simulates installation using the existing lists. It does not download packages, elevate privileges or write learning state. A temporary APT configuration clears installation success hooks for simulations, including no-change virtual package resolutions. Normal hooks remain enabled for real operations. A stale cache can cause a preview to fail. Review the package and sources before applying.
 
-`--apply` authorizes noninteractive installation of the target and its new required dependencies. It also authorizes a guarded attempt to undo new packages on failure. Recommendations are skipped. A refresh may change the proposed versions. Pin the target to require a specific version. A matching existing target is a no-op.
+`--apply` authorizes noninteractive installation of the target and its new required dependencies. It also authorizes a guarded attempt to undo new packages on failure. Every install phase excludes suggestions and recommendations, including section-specific recommendations. A refresh may change the proposed versions. Pin the target to require a specific version. A matching existing target is a no-op.
 
 Use a trusted, administrator-managed alternative list for the same distribution and suite if one is available. Configure it with a signed archive and the appropriate `Signed-By` key. Supply a nonempty, root-owned `.list` or `.sources` regular file up to 1 MiB. The tool rejects symlinks, group or other write access and explicit `Trusted`, `Allow-Insecure`, `Allow-Weak` and `Allow-Downgrade-To-Insecure` settings. It stages a private copy of the checked file for that attempt. Keep the system's normal APT authentication checks enabled.
 
