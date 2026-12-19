@@ -1,0 +1,13 @@
+collection: lamp
+version: 1.0.0
+description: Apache, MariaDB and PHP with MySQL support
+packages:
+- apache2
+- mariadb-server
+- php
+- libapache2-mod-php
+- php-mysql
+configurations:
+  hardware:
+    min_ram_mib: 2048
+    min_free_mib: 3072

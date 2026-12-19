@@ -1,0 +1,13 @@
+collection: devops
+version: 1.0.0
+description: Container and deployment tools
+packages:
+- git
+- curl
+- docker.io
+- ansible
+- jq
+configurations:
+  hardware:
+    min_ram_mib: 4096
+    min_free_mib: 5120
