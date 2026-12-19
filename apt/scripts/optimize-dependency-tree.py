@@ -681,6 +681,10 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--repo-root", type=Path, default=Path.cwd(), help="APT repository root")
     parser.add_argument("--index", type=Path, action="append", default=[], help="Packages or Packages.gz file")
     parser.add_argument("--dot", action="store_true", help="Include Graphviz DOT output")
+    parser.add_argument("--graph", type=Path, action="append", default=[], metavar="FILE",
+                        help="Export a new .html, .dot, .png or .svg file (repeatable)")
+    parser.add_argument("--check-circular", action="store_true",
+                        help="List circular dependency groups and return 1 if any exist")
     args = parser.parse_args(argv)
 
     try:
@@ -695,6 +699,17 @@ def main(argv: list[str]) -> int:
 
     resolution = resolve_targets(args.packages, packages, providers)
     print_summary(args.packages, resolution, args.dot)
+
+    if args.graph or args.check_circular:
+        from dependency_graph import export_graph
+
+        try:
+            cyclic = export_graph(resolution, args.graph, args.check_circular)
+        except (OSError, ValueError) as error:
+            print(error, file=sys.stderr)
+            return 2
+        if args.check_circular and cyclic:
+            return 1
 
     if resolution.missing or resolution.conflicts:
         return 1

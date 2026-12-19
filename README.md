@@ -181,9 +181,33 @@ exits with status `0` for a complete non-conflicting plan, `1` when missing
 dependencies or conflicts are detected, and `2` when indexes cannot be read or
 no package index is available.
 
+#### Explore the selected graph
+
+Use `--graph` once per new file. DOT export and cycle checking only need
+Python. Install Graphviz (`dot` on PATH) for HTML, SVG and PNG.
+
+```bash
+apt/scripts/optimize-dependency-tree.py --index ./Packages.gz cx-full \
+  --graph plan.html --graph plan.svg --graph plan.png --graph plan.dot
+apt/scripts/optimize-dependency-tree.py --index ./Packages.gz cx-full --check-circular
+```
+
+Open `plan.html` locally. Filter package names or select a node with a click,
+Enter or Space to highlight a shortest path from a requested package.
+Escape resets the view. Bold outlines mark targets. For a graph with
+`app → runtime → common → runtime`, the two edges between `runtime` and
+`common` are red. The incoming edge from `app` stays gray. Shared
+dependencies alone do not form a cycle.
+
+The graph shows resolved providers and selected alternatives. Check the
+terminal report for missing dependencies and conflicts. The optional
+`--check-circular` lists each cyclic group and returns 1 if any exist.
+Output errors return 2. Existing graph files are never overwritten.
+
 Run the focused regression suite with:
 
 ```bash
+python3 tests/test_dependency_graph.py
 make test-dep-tree-optimizer
 ```
 

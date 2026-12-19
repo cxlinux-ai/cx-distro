@@ -1,0 +1,90 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: BUSL-1.1 -->
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Package dependencies · CX Linux</title>
+<style>
+  body { margin: 0; font: 15px/1.5 system-ui, sans-serif; color: #142d47; background: #f1f5f9 }
+  header { padding: 1rem 4%; background: white; border-bottom: 1px solid #cbd5e1 }
+  h1 { margin: 0 0 .7rem; font-size: 1.4rem }
+  label { display: flex; flex-wrap: wrap; align-items: center; gap: .6rem }
+  input { font: inherit; padding: .4rem; border: 1px solid #8395ac; border-radius: 5px }
+  output { display: block; margin-top: .6rem; overflow-wrap: anywhere }
+  main { margin: 1rem 4%; overflow: auto; background: white; border: 1px solid #cbd5e1; border-radius: 8px }
+  svg { display: block; margin: auto }
+  .node { cursor: pointer }
+  .node:focus, .node:hover { outline: 2px solid #0369a1 }
+  .node.active :is(path, polygon) { fill: #c6f6ef }
+  .edge.active path { stroke-width: 3 }
+  .dim { opacity: .18 }
+  strong { color: #be3447 }
+</style>
+<header>
+  <h1>Package dependencies</h1>
+  <label>Filter by name <input type="search" placeholder="All packages" autocomplete="off">
+    <span>Bold borders mark targets. <strong>Red marks cycles.</strong></span>
+  </label>
+  <output aria-live="polite"></output>
+</header>
+<main><!--GRAPH--></main>
+<script>
+  const parents = /*PARENTS*/;
+  const input = document.querySelector('input');
+  const statusLine = document.querySelector('output');
+  const nodes = [...document.querySelectorAll('g.node')];
+  const edges = [...document.querySelectorAll('g.edge')];
+  const nameOf = item => item.querySelector('title').textContent;
+  function highlight(selected, pathEdges) {
+    for (const node of nodes) {
+      const match = selected.has(nameOf(node));
+      node.classList.toggle('dim', !match);
+      node.classList.toggle('active', match && !!pathEdges);
+    }
+    for (const edge of edges) {
+      const name = nameOf(edge);
+      const match = pathEdges ? pathEdges.has(name) :
+        name.split('->').every(part => selected.has(part));
+      edge.classList.toggle('dim', !match);
+      edge.classList.toggle('active', match && !!pathEdges);
+    }
+  }
+  function filter() {
+    const query = input.value.trim().toLowerCase();
+    const hits = nodes.map(nameOf).filter(name => name.includes(query));
+    highlight(new Set(hits));
+    statusLine.textContent = hits.length + ' of ' + nodes.length +
+      ' packages. Select a package to trace a shortest path from a target.';
+  }
+  for (const node of nodes) {
+    node.setAttribute('tabindex', '0');
+    node.setAttribute('role', 'button');
+    node.setAttribute('aria-label', nameOf(node));
+    node.addEventListener('click', () => {
+      const path = [];
+      const links = new Set();
+      for (let n = nameOf(node); n != null; n = parents[n]) {
+        path.push(n);
+        if (parents[n] != null) links.add(parents[n] + '->' + n);
+      }
+      input.value = '';
+      highlight(new Set(path), links);
+      statusLine.textContent = path.reverse().join(' → ') + ' · Esc to reset';
+    });
+    node.addEventListener('keydown', event => {
+      if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        node.dispatchEvent(new MouseEvent('click'));
+      }
+    });
+  }
+  input.addEventListener('input', filter);
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') {
+      input.value = '';
+      filter();
+    }
+  });
+  filter();
+</script>
+</html>
