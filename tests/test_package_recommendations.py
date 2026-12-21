@@ -29,6 +29,14 @@ def fake_apt(command, **kwargs):
         return subprocess.CompletedProcess(command, 0)
     if command[:4] == ["apt-get", "--simulate", "install", "--no-remove"]:
         return subprocess.CompletedProcess(command, 0)
+    if command[:4] == [
+        "dpkg-query",
+        "-W",
+        r"-f=${Package}\t${db:Status-Status}\n",
+        "--",
+    ]:
+        output = "".join(f"{name}\tinstalled\n" for name in command[4:])
+        return subprocess.CompletedProcess(command, 0, stdout=output)
     raise AssertionError(command)
 
 
@@ -205,10 +213,11 @@ class RecommendationTests(unittest.TestCase):
     def test_yes_installs_once_and_boosts_accepted_packages(self):
         self.ask.return_value = " Y "
         self.assertEqual(self.suggest("curl", context="dev"), ["jq"])
-        self.run.assert_called_with(
-            ["apt-get", "install", "--no-remove", "jq"], check=True
+        self.assertEqual(
+            self.run.call_args_list[2].args[0],
+            ["apt-get", "install", "--no-remove", "jq"],
         )
-        self.assertEqual(self.run.call_count, 3)
+        self.assertEqual(self.run.call_count, 4)
         self.assertEqual(
             self.suggest("git", "curl", context="dev", interactive=False)[0], "jq"
         )
@@ -221,13 +230,50 @@ class RecommendationTests(unittest.TestCase):
         self.assertEqual(offered, ["git-doc", "git-lfs", "jq"])
         plan = ["install", "--no-remove", "git-lfs", "jq"]
         self.assertEqual(
-            [call.args[0] for call in self.run.call_args_list[1:]],
+            [call.args[0] for call in self.run.call_args_list[1:3]],
             [["apt-get", "--simulate", *plan], ["apt-get", *plan]],
         )
+        self.assertEqual(self.run.call_args.args[0][4:], ["git-lfs", "jq"])
         self.assertEqual(
             self.rows("SELECT name, accepted FROM choices ORDER BY name"),
             [("git-lfs", 1), ("jq", 1)],
         )
+
+    def test_simulated_success_does_not_boost_an_absent_package(self):
+        def simulate(command, **kwargs):
+            if command[0] == "dpkg-query":
+                return subprocess.CompletedProcess(command, 1, stdout="")
+            return fake_apt(command, **kwargs)
+
+        self.run.side_effect = simulate
+        self.ask.return_value = "yes"
+        self.suggest("curl")
+        self.assertEqual(self.rows("SELECT * FROM choices"), [])
+        self.suggest("curl", interactive=False)
+        self.assertNotIn("accepted previously", self.out.getvalue())
+
+    def test_partial_install_records_only_confirmed_names(self):
+        def partial(command, **kwargs):
+            if command[0] == "dpkg-query":
+                output = "git-doc\tunpacked\njq\tinstalled\nother\tinstalled\n"
+                return subprocess.CompletedProcess(command, 1, stdout=output)
+            return fake_apt(command, **kwargs)
+
+        self.run.side_effect = partial
+        self.ask.return_value = "yes"
+        self.suggest("git", "curl", context="dev")
+        self.assertEqual(self.rows("SELECT name, accepted FROM choices"), [("jq", 1)])
+
+    def test_dpkg_error_discards_incomplete_results(self):
+        def broken(command, **kwargs):
+            if command[0] == "dpkg-query":
+                return subprocess.CompletedProcess(command, 2, stdout="jq\tinstalled\n")
+            return fake_apt(command, **kwargs)
+
+        self.run.side_effect = broken
+        self.ask.return_value = "yes"
+        self.suggest("curl")
+        self.assertEqual(self.rows("SELECT * FROM choices"), [])
 
     def test_unknown_selection_never_installs_or_records_a_choice(self):
         self.ask.return_value = "jq unlisted"
