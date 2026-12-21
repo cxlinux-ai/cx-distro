@@ -212,6 +212,24 @@ def _offer(db: sqlite3.Connection, names: list[str], context: str) -> None:
             )
             return
         subprocess.run(["apt-get", *plan], check=True)
+        # APT can return success in simulation or download-only mode. dpkg-query
+        # returns 1 for missing names but still prints the packages it found.
+        result = subprocess.run(
+            ["dpkg-query", "-W", r"-f=${Package}\t${db:Status-Status}\n", "--", *names],
+            check=False,
+            capture_output=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+        )
+        if result.returncode not in (0, 1):
+            return
+        installed = {
+            line.split("\t", 1)[0]
+            for line in result.stdout.splitlines()
+            if line.endswith("\tinstalled")
+        }
+        names = [name for name in names if name in installed]
     with db:
         db.executemany(
             "INSERT OR REPLACE INTO choices (context, name, accepted) VALUES (?, ?, ?)",
