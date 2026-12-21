@@ -361,6 +361,14 @@ def _build_parser() -> argparse.ArgumentParser:
     install = sub.add_parser("install", help="validate, resolve and install a collection")
     install.add_argument("target")
     install.add_argument("-y", "--yes", action="store_true", help="pass -y to apt-get")
+    install.add_argument(
+        "--recommendations",
+        choices=("off", "low", "normal", "high"),
+        default="off",
+        help="remember successful installs locally and offer up to 1, 3 or 5 related packages",
+    )
+    install.add_argument("--context", choices=("general", "dev", "server"), default="general")
+    install.add_argument("--ollama-model", help="optionally rerank suggestions with a local model")
     return parser
 
 
@@ -395,6 +403,19 @@ def main(argv: list[str] | None = None) -> int:
             name, constraint = _target(args.target)
             packages = install_collection(store, name, constraint, assume_yes=args.yes)
             print(f"installed {len(packages)} packages from {name}")
+            if args.recommendations != "off":
+                if __package__:
+                    from .package_recommendations import after_install
+                else:
+                    from package_recommendations import after_install
+
+                after_install(
+                    packages,
+                    level=args.recommendations,
+                    context=args.context,
+                    model=args.ollama_model,
+                    interactive=not args.yes,
+                )
         return 0
     except CollectionError as exc:
         print(f"error: {exc}", file=sys.stderr)
