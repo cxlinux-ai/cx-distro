@@ -51,9 +51,22 @@ def main(argv=None, *, runner=subprocess.run, which=shutil.which):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("packages", nargs="+", metavar="ECOSYSTEM:NAME[@VERSION]")
     parser.add_argument("--apply", action="store_true", help="Run the plan (default: preview only)")
+    parser.add_argument("--recover-to", metavar="DIR", help="Stage one pinned pip install under DIR")
+    parser.add_argument("--wheelhouse", metavar="DIR", help="Trusted directory of release wheels")
+    parser.add_argument("--fallback-wheels", metavar="DIR", help="Independent backup wheelhouse")
     args = parser.parse_args(argv)
     try:
         commands = [install_command(spec) for spec in args.packages]
+        if any(x is not None for x in (args.recover_to, args.wheelhouse, args.fallback_wheels)):
+            if (len(commands) != 1 or not args.packages[0].startswith("pip:")
+                    or "==" not in commands[0][-1] or not args.recover_to or not args.wheelhouse):
+                raise ValueError("Recovery needs one pip:NAME@VERSION, --recover-to and --wheelhouse")
+            if __package__:
+                from .pip_recovery import recover
+            else:
+                from pip_recovery import recover
+            return recover(commands[0][-1], args.recover_to, args.wheelhouse,
+                           args.fallback_wheels, apply=args.apply, runner=runner)
     except ValueError as error:
         print(error, file=sys.stderr)
         return 2
