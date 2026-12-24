@@ -47,15 +47,66 @@ The default registry is `~/.local/share/cx/collections`. Override it with `--sto
 
 When a dependency omits a version, the newest imported version is selected. A constraint selects the newest imported version satisfying all comma-separated comparisons. Circular dependencies, missing dependencies, unsafe package entries, duplicate packages/dependencies, unknown manifest fields, and invalid versions fail before `apt-get` is invoked.
 
-## Tests
+## Optional recommendations after install
+
+Recommendations are off by default. Enable them for a successful collection install with `--recommendations low`, `normal` or `high` to display up to one, three or five packages. Select `--context dev` for development tools, `--context server` for server companions or leave the context at `general`.
+
+For example, after importing `base-development` as shown above, run this command on a machine where you intend to install that collection.
 
 ```bash
-python3 -m unittest tests/test_collection_manager.py
-coverage run --source=tools/collection_manager.py -m unittest tests/test_collection_manager.py
-coverage report -m
+sudo python3 tools/collection_manager.py --store "$HOME/.local/share/cx/collections" \
+  install base-development --recommendations normal --context dev
 ```
 
-The tests use temporary registries and an injected fake package executor, so they never invoke privileged package installation.
+If Git and curl are in the collection and the related tools are available but absent, a first run can look like this.
+
+```text
+installed 2 packages from base-development
+Recommended packages:
+  - git-doc (offline Git documentation)
+  - git-lfs (large file support)
+  - jq (inspect JSON responses)
+Install recommendations? [y/N or listed package names]: git-doc jq
+```
+
+- Press **Enter** to skip once. An explicit `n` or `no` hides the displayed packages in that context in future runs.
+- Type listed names separated by spaces to select just those packages. In this example, `git-lfs` stays undecided. An unlisted name cancels the entire selection.
+- Type `y` or `yes` for all listed packages. The tool first simulates the exact selection together with `apt-get --simulate install --no-remove`. If the plan succeeds, it runs `apt-get install --no-remove` for that selection. Only a successful install boosts those names in the same context.
+- With `--yes`, redirected input or output, or `DEBIAN_FRONTEND=noninteractive`, the tool can display suggestions but never prompts or installs extras. A failure in this optional step does not change the result of the original install.
+
+### Local history and ranking
+
+Each opted-in run records the distinct base package names in the successfully requested collection plan, including its dependencies. This is local history of requests, so a package may already have been installed. The tool keeps the latest 100 plans and the last explicit choices by context in `~/.local/state/cx/recommendations.sqlite3`. This path belongs to the account running the command, typically root under `sudo`. To reset learning, remove that one file while the tool is idle. Turning recommendations off stops both recording and suggestions.
+
+Packages that appeared alongside a current package earn one point per earlier plan in the same context, up to six. For example, after recording a development plan with `git` and `make`, a later development plan with `git` can suggest `make` if it is now absent. Server plans do not inherit this pairing. A built-in general relationship adds three points and a matching development or server relationship adds five. For example, `python3` can suggest `python3-dev` in a development context or `gunicorn` on a server.
+
+When neither history nor built-in hints yield candidates, the tool checks the local APT metadata for up to 64 source packages. A plain `Recommends` entry adds two points and a plain `Suggests` entry adds one. Alternatives and version constraints are skipped. A previous acceptance adds eight points. Ties use package name order.
+
+The tool excludes current and declined packages. It checks up to 64 candidates with `apt-cache policy` and keeps only packages with an available candidate and no installed version. APT still resolves dependencies and checks the final install.
+
+### Optional local model
+
+The default ranking works offline with Python and the local APT cache. To rerank candidates, install [langchain-ollama](https://docs.langchain.com/oss/python/integrations/chat/ollama) in the interpreter running the command and specify a model you already have locally. For example, append `--ollama-model llama3.2` to the command above if that model is installed. Use a local model and disable any external tracing for private installations.
+
+The client uses `http://127.0.0.1:11434` and sends the context and up to ten eligible package names for ordering. It disables LangSmith tracing during the request. The prompt omits the underlying transactions and choices. The response must contain the same names exactly once. An invalid answer, missing library or unavailable service leaves the local order in place.
+
+Other Python installers can call the helper **after** their primary transaction succeeds.
+
+```python
+from tools.package_recommendations import after_install
+
+after_install(["nodejs"], context="dev", level="normal", interactive=False)
+```
+
+## Tests
+
+Run from the repository root with PyYAML installed. The tests use temporary registries and simulate APT and the optional model. The coverage commands also require the Python `coverage` package.
+
+```bash
+python3 -m unittest discover -s tests -p 'test_*.py'
+python3 -m coverage run --branch --include='*/tools/collection_manager.py,*/tools/package_recommendations.py' -m unittest discover -s tests -p 'test_*.py'
+python3 -m coverage report -m
+```
 
 ## Migrate an existing inventory
 
