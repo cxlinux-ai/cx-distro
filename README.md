@@ -211,6 +211,43 @@ python3 tests/test_dependency_graph.py
 make test-dep-tree-optimizer
 ```
 
+## Interactive package tutor
+
+Try a Docker lesson without installing the software or changing your APT configuration.
+
+```sh
+python3 tools/apt_tutor.py docker
+python3 tools/apt_tutor.py git --ask 'How can I start?'
+python3 tools/apt_tutor.py bash --no-save
+```
+
+Press Enter for the next unfinished step, or pick a menu item. Learn the concept,
+review example commands, then practise identifying a dry run. Choose **4** to
+ask questions (a blank line returns to the menu), **5** to compare installed
+and candidate versions on this machine, or **q** to quit. For example, ask
+"How do containers differ from VMs?" and then "Show an example".
+Commands are displayed only. Version checks read local APT policy.
+
+Docker (Debian package `docker.io`), Git and NGINX have built-in lessons.
+Other package names use the local `apt-cache show` description when available.
+Completed step names are stored per package in `$XDG_STATE_HOME/cx/tutor`
+(default `$HOME/.local/state/cx/tutor`). Use `--reset` to start over,
+`--state-dir PATH` to choose a directory, or `--no-save` to skip progress.
+One-shot `--ask` leaves progress untouched.
+
+For additional explanations and open-ended Q&A with a local model, first
+start a trusted local OpenAI-compatible chat server. Then use, for example,
+`python3 tools/apt_tutor.py docker --model my-model --port 8080`.
+Replace `my-model` with the model name the server exposes.
+Only `--model` enables HTTP. The tutor contacts `127.0.0.1` (default port
+11434) with the lesson, the question and at most one preceding Q&A pair.
+It does not send APT policy output or save conversations. The server may
+log requests. Keep private information out of questions and verify generated
+advice. Built-in answers for common questions and examples work offline.
+If the model is unavailable the tutor uses lesson notes.
+
+Run `python3 tests/test_apt_tutor.py` for the focused tests.
+
 ## Security
 
 ### Supply Chain
