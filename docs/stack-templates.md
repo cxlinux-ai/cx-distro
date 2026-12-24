@@ -49,7 +49,14 @@ replays those choices without prompting. Use `skip` to omit a goal.
 Separate goals with a comma, “and” or “then”. The planner matches English
 keywords to **whole templates**. Check the entire package list before choosing
 what to install. A request for a GPU ML setup needs an explicit decision on
-the CPU-only alternative. Each stack must fit the machine individually.
+the CPU-only alternative. For example, `"PostgreSQL or GPU ML" --reply postgres`
+selects only the database. Choosing `ml` instead triggers a second question
+about the CPU limitation. Confirm the stack by name again or choose `skip`.
+
+Version requests such as `"PostgreSQL 15"` also require a decision. The
+planner cannot pin version 15. Replying `postgres` accepts the template's
+package versions. The planner cannot exclude individual packages either.
+Each stack must fit the machine individually.
 The checks do not estimate combined download or installed size.
 
 An optional local model can suggest a template for an unfamiliar phrase.

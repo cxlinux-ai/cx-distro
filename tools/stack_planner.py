@@ -71,34 +71,47 @@ def suggest_stack(goal, catalog, model, port):
         connection.close()
 
 
+ACCELERATOR = r"gpus?|cuda|nvidia|cudnn|pytorch|tensorflow"
+VERSION = re.compile(r"(?:\s+(?:version\s+)?|\s*[@=:-]\s*)v?\d+(?:\.\d+)*\b")
+CATEGORIES = {
+    r"node(?:\.js|js)?|javascript|express": Choice(("mean", "mern"), "Angular (mean) or React (mern)?"),
+    r"web|website": Choice(("lamp", "mean", "mern"), "PHP (lamp), Angular (mean) or React (mern)?"),
+    r"database|db|sql": Choice(("postgres", "lamp"), "PostgreSQL or MariaDB as part of LAMP?"),
+}
+
+
 def classify(goal, catalog, model, port):
-    """Match specific goals before asking about broad or unsupported ones."""
+    """Return the requested components and any limits to confirm after selection."""
     text = goal.casefold()
-    if re.search(r"\b(no|not|without|except|remove|uninstall|don't|exclude|avoid)\b", text):
-        return Choice(tuple(catalog), "I can't apply exclusions or removals. Which whole stack?")
-    if re.search(r"\b(gpus?|cuda|nvidia|cudnn|pytorch|tensorflow)\b", text):
-        return Choice(("ml",), "Only a CPU ml stack is available. Accept that limitation?")
-    hits = []
-    for name, pattern in ALIASES.items():
-        match = re.search(rf"\b(?:{pattern})\b", text)
-        if name in catalog and match:
-            hits.append((match.start(), name))
-    matches = tuple(name for _, name in sorted(hits))
+    exclusions = r"\b(no|not|without|except|remove|uninstall|don['’]t|exclud(?:e[ds]?|ing)|avoid|omit)\b"
+    if re.search(exclusions, text):
+        return [Choice(tuple(catalog), "I can't apply exclusions or removals. Which whole stack?")], {}
+
+    hits, limits = [], {}
+    patterns = {pattern: Choice((name,)) for name, pattern in ALIASES.items() if name in catalog}
+    patterns[ACCELERATOR] = Choice(("ml",))
+    patterns.update(CATEGORIES)
+    for pattern, choice in patterns.items():
+        for match in re.finditer(rf"\b(?:{pattern})\b", text):
+            hits.append((match.start(), choice))
+            if VERSION.match(text, match.end()):
+                for name in choice.options:
+                    limits[name] = "The requested version cannot be pinned. Use the manifest defaults?"
+    if re.search(rf"\b(?:{ACCELERATOR})\b", text):
+        limits["ml"] = "Only a CPU ml stack is available. " + limits.get("ml", "Accept that limitation?")
+
+    ordered = list(dict.fromkeys(choice for _, choice in sorted(hits, key=lambda hit: hit[0])))
     if re.search(r"\b(?:or|either)\b", text):
-        return Choice(matches if len(matches) > 1 else tuple(catalog), "Which alternative?")
-    if matches:
-        return Choice(matches)
-    if re.search(r"\b(node(?:\.js|js)?|javascript|express)\b", text):
-        return Choice(("mean", "mern"), "Angular (mean) or React (mern)?")
-    if re.search(r"\b(web|website)\b", text):
-        return Choice(("lamp", "mean", "mern"), "PHP (lamp), Angular (mean) or React (mern)?")
-    if re.search(r"\b(database|db|sql)\b", text):
-        return Choice(("postgres", "lamp"), "PostgreSQL or MariaDB as part of LAMP?")
-    if model:
-        hint = suggest_stack(goal, catalog, model, port)
-        if hint:
-            return Choice(tuple(catalog), f"Local model suggests {hint}. Which stack?")
-    return Choice(tuple(catalog), "No clear match. Which stack?")
+        options = tuple(dict.fromkeys(name for c in ordered for name in c.options))
+        return [Choice(options if len(options) > 1 else tuple(catalog), "Which alternative?")], limits
+    if ordered:
+        # "React" satisfies "Node.js", while "PostgreSQL" still needs its own step.
+        choices = [c for c in ordered if not any(set(other.options) < set(c.options) for other in ordered)]
+        return choices, limits
+
+    hint = suggest_stack(goal, catalog, model, port) if model else None
+    reason = f"Local model suggests {hint}." if hint else "No clear match."
+    return [Choice(tuple(catalog), f"{reason} Which stack?")], {}
 
 
 def resolve(request, catalog, replies, interactive, model, port):
@@ -109,17 +122,14 @@ def resolve(request, catalog, replies, interactive, model, port):
         raise CollectionError("Give at least one installation goal")
     answers = iter(replies)
     selected = []
-    for goal in goals:
-        choice = classify(goal, catalog, model, port)
-        if not choice.question:
-            selected.extend(choice.options)
-            continue
+
+    def ask(goal, choice):
         options = [name for name in choice.options if name in catalog]
         prompt = f"{goal!r} — {choice.question} [{', '.join([*options, 'skip'])}]"
         reply = next(answers, None)
         if reply is None and interactive:
             if selected:
-                print("Selected so far:", ", ".join(dict.fromkeys(selected)))
+                print("Selected so far:", ", ".join(selected))
             try:
                 reply = input(prompt + " ")
             except EOFError:
@@ -128,14 +138,23 @@ def resolve(request, catalog, replies, interactive, model, port):
             print(f"{prompt}\nAppend --reply NAME to answer or use --interactive.")
             return None
         name = reply.strip().casefold()
-        if name == "skip":
-            continue
-        if name not in options:
+        if name != "skip" and name not in options:
             raise CollectionError(f"{prompt}\nInvalid choice {name!r}")
-        selected.append(name)
+        return name
+
+    for goal in goals:
+        choices, limits = classify(goal, catalog, model, port)
+        for choice in choices:
+            name = ask(goal, choice) if choice.question else choice.options[0]
+            if name in limits:
+                name = ask(goal, Choice((name,), limits[name]))
+            if name is None:
+                return None
+            if name != "skip" and name not in selected:
+                selected.append(name)
     if next(answers, None) is not None:
         raise CollectionError("More replies than questions")
-    return list(dict.fromkeys(selected))
+    return selected
 
 
 def preview(args, catalog, machine, incompatibilities):

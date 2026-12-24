@@ -73,6 +73,44 @@ class StackPlanTests(unittest.TestCase):
         self.assertIn("1. postgres", text)
         self.assertIn("2. lamp", text)
 
+    def test_gpu_limit_only_applies_to_the_selected_alternative(self):
+        request = "PostgreSQL or GPU ML"
+        self.assertIn("postgres, ml", self.cli(request, expected=2))
+        text = self.cli(request, "--reply", "postgres")
+        self.assertIn("postgresql-client", text)
+        self.assertNotIn("python3-sklearn", text)
+        self.assertIn("CPU", self.cli(request, "--reply", "ml", expected=2))
+        text = self.cli(request, "--reply", "ml", "--reply", "ml")
+        self.assertIn("python3-sklearn", text)
+        self.assertNotIn("postgresql-client", text)
+
+    def test_ambiguous_component_preserves_the_other_stack(self):
+        request = "PostgreSQL with Node.js"
+        prompt = self.cli(request, expected=2)
+        self.assertIn("Angular", prompt)
+        self.assertNotIn("Packages (", prompt)
+        result = self.cli(request, "--reply", "mern")
+        self.assertIn("1. postgres", result)
+        self.assertIn("2. mern", result)
+        self.assertIn("node-react", result)
+        text = self.cli("Node.js with Angular and a database", "--reply", "postgres")
+        self.assertIn("1. mean", text)
+        self.assertIn("2. postgres", text)
+
+    def test_requested_versions_require_consent_to_manifest_defaults(self):
+        for request in ("PostgreSQL 15", "postgres@15.1", "PostgreSQL v15", "postgres=15"):
+            with self.subTest(request=request):
+                text = self.cli(request, expected=2)
+                self.assertIn("version", text)
+                self.assertNotIn("Packages (", text)
+                self.assertIn("postgresql-client", self.cli(request, "--reply", "postgres"))
+        self.cli("On host 15 install PostgreSQL for 3 users")
+        self.cli("PostgreSQL 15 or React", "--reply", "mern")
+        self.assertIn("version", self.cli("Node.js 22", "--reply", "mean", expected=2))
+        text = self.cli("GPU ML with TensorFlow 2.15", expected=2)
+        self.assertIn("version", text)
+        self.assertIn("CPU", text)
+
     def test_gpu_goal_needs_explicit_cpu_fallback_and_sufficient_ram(self):
         request = "I need to run machine learning models on my GPU"
         self.assertIn("CPU", self.cli(request, expected=2))
@@ -92,7 +130,8 @@ class StackPlanTests(unittest.TestCase):
                 self.assertNotIn("Packages (", self.cli(*args, expected=1))
 
     def test_exclusions_and_unrecognized_goals_do_not_silently_install(self):
-        for goal in ("PHP without MariaDB", "remove postgres", "redis", "Apache and redis"):
+        for goal in ("PHP without MariaDB", "PHP excluding MariaDB", "PHP excluding MySQL",
+                     "remove postgres", "redis", "Apache and redis"):
             with self.subTest(goal=goal):
                 self.assertNotIn("Packages (", self.cli(goal, expected=2))
 
