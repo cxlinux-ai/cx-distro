@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BUSL-1.1
-"""Create, check and install standalone stack templates using CX collections."""
+"""Create, plan, check and install standalone stack templates using CX collections."""
 
 from __future__ import annotations
 
@@ -15,9 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
-
 from collection_manager import (
-    CollectionError, CollectionStore, NAME_RE, install_collection, load_collection,
+    NAME_RE,
+    CollectionError,
+    CollectionStore,
+    install_collection,
+    load_collection,
     packages_for_plan,
 )
 
@@ -81,6 +84,12 @@ def main(argv=None, *, detect=local_hardware, runner=subprocess.run):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("list")
+    plan = commands.add_parser("plan", help="Preview one or more built-in stacks without installing")
+    plan.add_argument("request", help="Quoted installation goals in the order you want them")
+    plan.add_argument("--reply", action="append", default=[], help="Answer the next question by name")
+    plan.add_argument("--interactive", action="store_true", help="Prompt for any remaining choices")
+    plan.add_argument("--model", help="Ask a local model for hints on unmatched goals")
+    plan.add_argument("--port", type=int, default=11434, help="Loopback model port (default 11434)")
     create = commands.add_parser("create")
     create.add_argument("name")
     create.add_argument("packages", nargs="+")
@@ -108,6 +117,13 @@ def main(argv=None, *, detect=local_hardware, runner=subprocess.run):
             return 0
 
         machine = detect()
+        if args.command == "plan":
+            from stack_planner import preview
+
+            if not 1 <= args.port <= 65535:
+                raise CollectionError("Invalid local model port")
+            catalog = {path.stem: validate_template(path) for path in sorted(BUILTINS.glob("*.yaml"))}
+            return preview(args, catalog, machine, incompatibilities)
         if args.command == "list":
             for path in sorted(BUILTINS.glob("*.yaml")):
                 template = validate_template(path)

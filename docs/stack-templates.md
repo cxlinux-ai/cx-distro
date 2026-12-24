@@ -27,6 +27,52 @@ The templates target Debian 13. For MEAN and MERN, configure a MongoDB
 service separately and install the application dependencies (including the
 MongoDB driver and Angular where applicable) from the project's lockfile.
 
+## Plan several stacks
+
+The `plan` command previews built-in templates in request order. It uses the
+same manifest checks, hardware thresholds and package version checks as the
+other stack tools. It never calls APT, writes a profile or saves a conversation.
+
+```sh
+python3 tools/stack_templates.py plan "React and Angular, then PostgreSQL"
+python3 tools/stack_templates.py plan "Docker and a web app, then a database" --interactive
+python3 tools/stack_templates.py plan "Docker and a web app, then a database" \
+  --reply mern --reply postgres
+```
+
+The first example requests 12 packages across three templates. Node.js, npm
+and Express are shared, so the combined preview lists nine distinct packages.
+In the interactive example, choose `mern` and `postgres` at the two prompts.
+Add another goal to the same plan or press Enter to finish. The last command
+replays those choices without prompting. Use `skip` to omit a goal.
+
+Separate goals with a comma, “and” or “then”. The planner matches English
+keywords to **whole templates**. Check the entire package list before choosing
+what to install. A request for a GPU ML setup needs an explicit decision on
+the CPU-only alternative. Each stack must fit the machine individually.
+The checks do not estimate combined download or installed size.
+
+An optional local model can suggest a template for an unfamiliar phrase.
+For example, with a local Ollama model already available, run
+
+```sh
+python3 tools/stack_templates.py plan "a relational data store with libpq support" \
+  --model llama3.2:3b --interactive
+```
+
+Only `--model` enables requests. It sends unmatched phrases and built-in
+descriptions to the OpenAI-compatible chat endpoint on `127.0.0.1:11434`
+(`--port` overrides the port). Use a trusted local server and model. The tool
+supplies no credentials and downloads no models. The model may suggest a
+wrong stack, so every suggestion needs a choice by name. Unavailable or
+malformed responses fall back to the regular question. Only validated
+local templates can contribute packages.
+
+The exit status is 0 for a complete preview, 2 for a pending question or
+invalid command syntax, and 1 for a failed check or invalid choice.
+Run `python3 -m unittest discover -s tests -p 'test_stack*.py'` to test
+the planner and stack commands offline.
+
 ## Share a custom stack
 
 ```sh
