@@ -47,7 +47,7 @@ def install_command(spec):
     return ["go", "install", name + "@" + (version or "latest")]
 
 
-def main(argv=None, *, runner=subprocess.run, which=shutil.which):
+def main(argv=None, *, runner=subprocess.run, which=shutil.which, report=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("packages", nargs="+", metavar="ECOSYSTEM:NAME[@VERSION]")
     parser.add_argument("--apply", action="store_true", help="Run the plan (default: preview only)")
@@ -56,6 +56,8 @@ def main(argv=None, *, runner=subprocess.run, which=shutil.which):
         commands = [install_command(spec) for spec in args.packages]
     except ValueError as error:
         print(error, file=sys.stderr)
+        if report:
+            report("parse", error)
         return 2
 
     for command in commands:
@@ -68,12 +70,16 @@ def main(argv=None, *, runner=subprocess.run, which=shutil.which):
     for command in commands:
         if which(command[0]) is None:
             print(f"Missing executable: {command[0]}", file=sys.stderr)
+            if report:
+                report("manager", FileNotFoundError())
             return 2
     if any(spec.startswith("pip:") for spec in args.packages):
         try:
             runner([sys.executable, "-m", "pip", "--version"], check=True)
         except (OSError, subprocess.CalledProcessError) as error:
             print(f"Cannot run pip for {sys.executable}: {error}", file=sys.stderr)
+            if report:
+                report("preflight", error)
             return 2
 
     for spec, command in zip(args.packages, commands):
@@ -81,6 +87,8 @@ def main(argv=None, *, runner=subprocess.run, which=shutil.which):
             runner(command, check=True)
         except (OSError, subprocess.CalledProcessError) as error:
             print(f"Failed to install {spec}: {error}", file=sys.stderr)
+            if report:
+                report("install", error)
             return 1
     return 0
 

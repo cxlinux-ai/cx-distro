@@ -123,6 +123,12 @@ preseed/file=/cdrom/preseed/cx.preseed
 - Admin user creation
 - CX repository configuration
 
+### Optional installer diagnostics
+
+Run `./tools/cortex install pip:wheel` to preview an ecosystem install. Error
+reports are off by default. See the [privacy policy and opt-in steps](docs/diagnostics.md)
+for the receiver requirements, local log and how to turn reports off.
+
 ## APT Repository
 
 CX uses a signed APT repository with deb822 format:
