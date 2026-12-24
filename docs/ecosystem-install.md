@@ -38,3 +38,43 @@ isolated environments where appropriate. The wrapper never invokes sudo.
 
 Run `python3 tests/test_ecosystem_install.py` for the offline tests. They
 use a recording runner and need no language package managers.
+
+## Recover a failed pip install
+
+For a CX tool shipped as wheels, stage one pinned package and its dependencies
+in a fresh virtual environment. Use Linux, Python 3.10+ with venv, and pip
+22.3+ on the host. Choose a private release directory per tool and trusted
+wheel directories containing the full dependency set. Review the wheels,
+including dependency references, first. This does not sandbox package code.
+
+```sh
+python3 tools/ecosystem_install.py pip:packaging@24.2 \
+  --recover-to "$HOME/.local/share/cx/packaging" \
+  --wheelhouse /srv/releases --fallback-wheels /srv/backup
+```
+
+The preview creates nothing. Repeat with `--apply` to install. Use
+`$HOME/.local/share/cx/packaging/current/bin/python` or the scripts in
+that bin directory. Normal installs without these options are unchanged.
+
+* Missing dependency or failed dependency check — pip resolves again in a
+  clean environment from the optional backup. The sources are never mixed.
+* Interrupted read or damaged archive — retry once without a cache, then
+  try the backup if supplied. All attempts keep the requested version.
+* Disk, permission or unknown error — stop immediately and report failure.
+  Correct the local problem before retrying.
+
+Each pip command has a two-minute timeout. pip uses `--no-index` and wheels
+only. A directory lock prevents simultaneous updates. After install and
+`pip check` succeed, an atomic symlink switch activates the new environment.
+Failed attempts discard their staging directories, leaving the old release
+active. On a first install failure there is no active release.
+
+If the backup worked, the next run with the same pin and directory pair
+tries it first. Changing the pin resets this preference. The active
+environment records only the package, directory paths and source choice.
+Keep earlier releases while processes depend on them. Remove unused
+releases manually after checking which directory `current` points to.
+
+Run `python3 tests/test_pip_recovery.py` to exercise recovery, including
+an offline installation with a missing dependency and a broken upgrade.
