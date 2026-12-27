@@ -44,6 +44,11 @@ class Apt:
             assert kwargs["env"]["LC_ALL"] == "C"
             assert kwargs["stdin"] == subprocess.DEVNULL
             assert "--download-only" in args or "update" in args
+        if "--download-only" in args:
+            config = Path(args[args.index("-c") + 1])
+            assert config.read_text().strip() == "#clear APT::Install::Post-Invoke-Success;"
+        else:
+            assert "-c" not in args
         for arg in args:
             if arg.startswith(("Dir::State::lists=", "Dir::Cache::archives=")):
                 folder = Path(arg.partition("=")[2])

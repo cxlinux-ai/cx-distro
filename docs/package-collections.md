@@ -67,8 +67,13 @@ Use Debian package names, optionally with an architecture and an exact pin
 | Access denied, failed index update, unknown failure or an exhausted remedy | Stop and remove temporary files. No install was started. Check the source, credentials or pin before retrying. |
 
 The two remedies can run in either order, with at most three download attempts.
-APT keeps its configured trust checks and hooks. The manager does not edit
-sources, add mirrors, replace shared lists or clear the system archive cache.
+APT keeps its trust checks. Install preconditions can run on each download
+attempt and again on apply. Update hooks run on refresh. Use the normal
+installer if your hooks require a single invocation. The install success hook
+is reserved for the final call, including when everything is already installed.
+The manager does not edit sources, add mirrors, replace shared lists or clear
+the system archive cache.
+
 After a successful transfer retry without an index change, it saves one
 32-byte fingerprint of the requested targets in `~/.cache/cx/apt-retry` for
 the invoking account. For one hour, a match requests fresh transfers on the

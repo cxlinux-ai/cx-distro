@@ -408,6 +408,10 @@ def _recover_install(targets: list[str], assume_yes: bool, runner: Callable[...,
         root = Path(folder)
         # Let APT's _apt user traverse to its partial directories.
         root.chmod(0o711)
+        # Even a download-only no-op can fire the install success hook. Leave
+        # preconditions intact and reserve that notification for the real call.
+        stage = root / "stage.conf"
+        stage.write_text("#clear APT::Install::Post-Invoke-Success;\n", encoding="ascii")
         options = [
             "-o",
             "Dir::Cache::pkgcache=",
@@ -439,7 +443,8 @@ def _recover_install(targets: list[str], assume_yes: bool, runner: Callable[...,
             ]
             print(f"APT: preparing archives (attempt {attempt + 1}/3).", file=sys.stderr)
             headers = NO_CACHE if uncached else []
-            result = prepare([*common, "--download-only", "--yes", "-q=1", *headers, "--", *targets])
+            download = ["--download-only", "--yes", "-q=1", "-c", str(stage)]
+            result = prepare([*common, *download, *headers, "--", *targets])
             if result.returncode == 0:
                 # The file method may report success without caching a .deb.
                 if re.search(r"^Get:\d+ (file|cdrom):", result.stdout, re.MULTILINE):
