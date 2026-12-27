@@ -5,10 +5,14 @@ from __future__ import annotations
 
 import argparse
 import functools
+import hashlib
+import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -306,22 +310,225 @@ def apt_package_arg(package: str) -> str:
     return f"{name}={version}"
 
 
+# Keep the stock installer unchanged. Recovery accepts concrete Debian names
+# and optional exact pins only: no patterns, local files or removal requests.
+APT_TARGET = re.compile(
+    r"[a-z0-9][a-z0-9+.-]*(?<!-)(?::[a-z0-9][a-z0-9-]*(?<!-))?(?:=[0-9][a-zA-Z0-9.:+~-]*)?"
+)
+NO_CACHE = ["-o", "Acquire::http::No-Cache=true", "-o", "Acquire::https::No-Cache=true"]
+
+
+def _recovery_arg(target: str) -> str:
+    # APT 2.6 can strip a trailing + and silently install 1.0 for a 1.0+
+    # pin. Match the literal character, or qualify a name like g++.
+    if not APT_TARGET.fullmatch(target) or target.endswith("-"):
+        raise CollectionError("recovery requires plain Debian package names and optional exact versions")
+    if target.endswith("+"):
+        return target[:-1] + "[+]" if "=" in target else target + ":native"
+    return target
+
+
+def _apt_remedy(output: str, *, refreshed: bool) -> str | None:
+    """Classify C-locale acquisition diagnostics. Unrecognized errors stop."""
+    errors = [s[3:] for s in output.splitlines() if s.startswith("E: ")]
+    actions = set()
+    for message in errors:
+        if message.startswith("Failed to fetch "):
+            # Ignore the URI, which can contain credentials or misleading words.
+            parts = message[len("Failed to fetch ") :].split(maxsplit=1)
+            cause = parts[1] if len(parts) == 2 else ""
+            if re.match(r"(401|403)\b", cause):
+                return "denied"
+            if re.match(r"(404|410)\b", cause):
+                actions.add("refresh")
+            elif re.match(
+                r"(408|500|502|503|504)\b|Hash Sum mismatch|File has unexpected size|"
+                r"Temporary failure resolving|Could not connect to|Connection (failed|reset|timed out)",
+                cause,
+            ):
+                actions.add("retry")
+            else:
+                return None
+        elif message.startswith(("Packages were downgraded and -y", "Held packages were changed and -y")):
+            return "confirm"
+        elif message.startswith(("Unable to fetch some archives", "Some files failed to download")):
+            continue
+        elif (
+            message.startswith("Unable to locate package ")
+            or message.endswith("has no installation candidate")
+            or (message.startswith("Version '") and message.endswith("was not found"))
+        ):
+            actions.add("refresh")
+        elif message.startswith("Unable to correct problems") and re.search(
+            r"\b(?:Pre-?)?Depends: [^\n]+ but (?:it is not (?:installable|going to be installed)|"
+            r"\S+ is to be installed)\b",
+            output,
+        ):
+            actions.add("refresh")
+        elif message.startswith(
+            ("The following information from --solver", "Couldn't find any package by glob ")
+        ):
+            continue
+        else:
+            return None
+    # Refresh first on mixed errors. A repeated 404 must not mask the
+    # still-unused clean retry for another archive.
+    if "refresh" in actions and not refreshed:
+        return "refresh"
+    if "retry" in actions:
+        return "retry"
+    return "refresh" if "refresh" in actions else None
+
+
+def _recent_retry(hint: Path, key: bytes) -> bool:
+    """One advisory cache hint. Never read commands, sources or packages from it."""
+    try:
+        if not hint.is_file() or not 0 <= time.time() - hint.stat().st_mtime < 3600:
+            return False
+        with hint.open("rb") as file:
+            return file.read(len(key) + 1) == key
+    except OSError:
+        return False
+
+
+def _remember_retry(hint: Path, key: bytes) -> None:
+    try:
+        hint.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with tempfile.TemporaryDirectory(dir=hint.parent) as folder:
+            pending = Path(folder) / "hint"
+            pending.touch(mode=0o600)
+            pending.write_bytes(key)
+            pending.replace(hint)
+    except OSError:
+        pass  # A successful install must not fail because the cache is read-only.
+
+
+def _recover_install(targets: list[str], assume_yes: bool, runner: Callable[..., Any]) -> None:
+    """Recover before dpkg, using only the machine's configured APT sources."""
+    selectors = [_recovery_arg(t) for t in targets]
+    if not selectors:
+        raise CollectionError("no packages to recover")
+    hint = Path.home() / ".cache" / "cx" / "apt-retry"
+    key = hashlib.sha256("\n".join(sorted(targets)).encode()).digest()
+    uncached = _recent_retry(hint, key)
+    retried = refreshed = False
+
+    def prepare(command: list[str]) -> subprocess.CompletedProcess:
+        return runner(
+            command,
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL,
+            env={**os.environ, "LC_ALL": "C"},
+            text=True,
+            errors="replace",
+        )
+
+    with tempfile.TemporaryDirectory(prefix="cx-apt-") as folder:
+        root = Path(folder)
+        # Let APT's _apt user traverse to its partial directories.
+        root.chmod(0o711)
+        # Even a download-only no-op can fire the install success hook. Leave
+        # preconditions intact and reserve that notification for the real call.
+        stage = root / "stage.conf"
+        stage.write_text("#clear APT::Install::Post-Invoke-Success;\n", encoding="ascii")
+        options = [
+            "-o",
+            "Dir::Cache::pkgcache=",
+            "-o",
+            "Dir::Cache::srcpkgcache=",
+            "-o",
+            "Acquire::Retries=0",
+            "-o",
+            "APT::Get::Fix-Missing=false",
+            # Otherwise a missing name such as x.y can silently select x-y.
+            "-o",
+            "APT::Cmd::Pattern-Only=true",
+        ]
+        download = ["--download-only", "--yes", "-q=1", "-c", str(stage)]
+        if not assume_yes:
+            # Allow staging so interactive users can review the real prompt.
+            # Neither flag is forwarded to apply or to unattended installs.
+            download.extend(["--allow-downgrades", "--allow-change-held-packages"])
+        if uncached:
+            print("APT: requesting fresh transfers based on the last successful retry.", file=sys.stderr)
+        # One clean transfer and one index refresh, in either order.
+        while True:
+            attempt = int(retried) + int(refreshed)
+            archives = root / f"archives-{attempt}"
+            archives.mkdir()
+            archives.chmod(0o711)
+            common = [
+                "apt-get",
+                *options,
+                "-o",
+                f"Dir::Cache::archives={archives}",
+                "--no-remove",
+                "install",
+            ]
+            print(f"APT: preparing archives (attempt {attempt + 1}/3).", file=sys.stderr)
+            headers = NO_CACHE if uncached else []
+            result = prepare([*common, *download, *headers, "--", *selectors])
+            if result.returncode == 0:
+                # The file method may report success without caching a .deb.
+                if re.search(r"^Get:\d+ (file|cdrom):", result.stdout, re.MULTILINE):
+                    raise CollectionError("Local media cannot be staged. Run install without --recover.")
+                break
+            # Drop partial files before making room for the next complete set.
+            shutil.rmtree(archives)
+            remedy = _apt_remedy(result.stdout, refreshed=refreshed) if result.returncode == 100 else None
+            if remedy == "retry" and not retried:
+                print("APT: download or checksum error. Requesting a fresh copy.", file=sys.stderr)
+                uncached = retried = True
+            elif remedy == "refresh" and not refreshed:
+                print("APT: missing archive or dependency. Refreshing private indexes.", file=sys.stderr)
+                lists = root / "lists"
+                lists.mkdir()
+                lists.chmod(0o711)
+                options.extend(["-o", f"Dir::State::lists={lists}"])
+                update = prepare(["apt-get", *options, *NO_CACHE, "--error-on=any", "update"])
+                if update.returncode:
+                    raise CollectionError(
+                        "APT index refresh failed. Check configured sources and signatures."
+                    )
+                refreshed = True
+            else:
+                reason = {
+                    "denied": "repository access denied. Check credentials and permissions",
+                    "confirm": "run without --yes to review a downgrade or held package change",
+                    "retry": "download still failing after a clean retry",
+                    "refresh": "package or dependency still unavailable after refreshing indexes",
+                }.get(remedy, "check package pins, sources, locks and connectivity")
+                raise CollectionError(f"APT preparation failed: {reason}. Installation has not started.")
+
+        # Never retry this call: dpkg or a maintainer script may have changed
+        # state before failing. Keep the caller's interactive confirmation.
+        try:
+            runner([*common, "--no-download", *(["-y"] if assume_yes else []), "--", *selectors], check=True)
+        except subprocess.CalledProcessError as exc:
+            raise CollectionError("APT install failed. Check dpkg --audit before retrying.") from exc
+        if retried and not refreshed:
+            _remember_retry(hint, key)
+
+
 def install_collection(
     store: CollectionStore,
     name: str,
     constraint: str = "",
     *,
     assume_yes: bool = False,
+    recover: bool = False,
     runner: Callable[..., Any] = subprocess.run,
 ) -> list[str]:
     plan = store.plan(name, constraint)
     packages = packages_for_plan(plan)
-    command = ["apt-get", "install"]
-    if assume_yes:
-        command.append("-y")
-    command.extend(apt_package_arg(package) for package in packages)
+    targets = [apt_package_arg(package) for package in packages]
     try:
-        runner(command, check=True)
+        if recover:
+            _recover_install(targets, assume_yes, runner)
+        else:
+            runner(["apt-get", "install", *(["-y"] if assume_yes else []), *targets], check=True)
     except (OSError, subprocess.CalledProcessError) as exc:
         raise CollectionError(f"package installation failed: {exc}") from exc
     return packages
@@ -361,6 +568,10 @@ def _build_parser() -> argparse.ArgumentParser:
     install = sub.add_parser("install", help="validate, resolve and install a collection")
     install.add_argument("target")
     install.add_argument("-y", "--yes", action="store_true", help="pass -y to apt-get")
+    install.add_argument(
+        "--recover", action="store_true",
+        help="stage downloads, retry failed transfers and refresh missing package indexes before installing",
+    )
     return parser
 
 
@@ -393,7 +604,7 @@ def main(argv: list[str] | None = None) -> int:
             print("packages: " + " ".join(packages_for_plan(plan)))
         elif args.command == "install":
             name, constraint = _target(args.target)
-            packages = install_collection(store, name, constraint, assume_yes=args.yes)
+            packages = install_collection(store, name, constraint, assume_yes=args.yes, recover=args.recover)
             print(f"installed {len(packages)} packages from {name}")
         return 0
     except CollectionError as exc:

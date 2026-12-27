@@ -47,12 +47,56 @@ The default registry is `~/.local/share/cx/collections`. Override it with `--sto
 
 When a dependency omits a version, the newest imported version is selected. A constraint selects the newest imported version satisfying all comma-separated comparisons. Circular dependencies, missing dependencies, unsafe package entries, duplicate packages/dependencies, unknown manifest fields, and invalid versions fail before `apt-get` is invoked.
 
+## Recover a collection download
+
+```bash
+sudo python3 tools/collection_manager.py --store "$HOME/.local/share/cx/collections" \
+    install data-science-stack --recover
+```
+
+Without `--recover`, the usual single `apt-get install` runs. With it, APT first
+downloads the whole plan into a temporary archive directory. Allow space for
+the packages and possibly one set of indexes in the system temporary directory.
+Use Debian package names, optionally with an architecture and an exact pin
+(e.g. `libfoo:amd64@1:2.0-1`). Use the normal installer for local media.
+
+| During preparation | Action |
+| --- | --- |
+| Transfer times out, server returns 503, size or checksum is wrong | Discard that attempt. Retry once in an empty directory and request fresh HTTP(S) responses. |
+| Archive returns 404/410, a package or pin is missing, or a dependency is unavailable or too old | Run one strict update into separate index files using the configured repositories. Retry the same targets and pins. An unpinned package may resolve to a newer version. |
+| Access denied, failed index update, unknown failure or an exhausted remedy | Stop and remove temporary files. No install was started. Check the source, credentials or pin before retrying. |
+
+The two remedies can run in either order, with at most three download attempts.
+If one archive is missing and another is corrupted, the manager refreshes
+first and can still make a clean transfer if the error persists.
+APT keeps its trust checks. Install preconditions can run on each download
+attempt and again on apply. Update hooks run on refresh. Use the normal
+installer if your hooks require a single invocation. The install success hook
+is reserved for the final call, including when everything is already installed.
+The manager does not edit sources, add mirrors, replace shared lists or clear
+the system archive cache.
+
+After a successful transfer retry without an index change, it saves one
+32-byte fingerprint of the requested targets in `~/.cache/cx/apt-retry` for
+the invoking account. For one hour, a match requests fresh transfers on the
+first attempt. Deleting this optional hint is safe.
+
+Once staged, the manager runs one `apt-get install --no-download --no-remove`.
+APT can still prompt before a downgrade or a change to a held package.
+If unattended installation is refused, omit `--yes` and review APT's plan.
+The options that permit staging do not authorize applying those changes.
+
+Cleanup rolls back only the temporary preparation. If the actual install fails,
+package files may have changed. Check `dpkg --audit` and APT's diagnostics
+before taking further action. The manager never replays maintainer scripts
+or automatically uninstalls packages.
+
 ## Tests
 
 ```bash
-python3 -m unittest tests/test_collection_manager.py
-coverage run --source=tools/collection_manager.py -m unittest tests/test_collection_manager.py
-coverage report -m
+python3 -m unittest discover -s tests -p 'test_collection*.py'
+coverage run --branch --source=tools -m unittest discover -s tests -p 'test_collection*.py'
+coverage report --include='*collection_manager.py' -m
 ```
 
 The tests use temporary registries and an injected fake package executor, so they never invoke privileged package installation.
