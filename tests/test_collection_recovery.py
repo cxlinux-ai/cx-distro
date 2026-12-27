@@ -105,12 +105,31 @@ class RecoveryTests(unittest.TestCase):
             for args in apt.commands:
                 self.assertIn("--no-remove", args)
                 self.assertIn("APT::Cmd::Pattern-Only=true", args)
-                self.assertEqual(args[-3:], ["--", "libfoo:amd64=1:2.0-1", "g++"])
+                self.assertEqual(args[-3:], ["--", "libfoo:amd64=1:2.0-1", "g++:native"])
             self.assertEqual("-y" in final, yes)
             self.assertNotIn("--yes", final)
             self.assertIn("--yes", first)
+            for flag in ("--allow-downgrades", "--allow-change-held-packages"):
+                self.assertEqual(flag in first, not yes)
+                self.assertNotIn(flag, final)
             self.assertEqual(apt.folders[0], apt.folders[1])
             self.assertFalse(self.hint.exists())
+
+    def test_literal_plus_and_empty_plan(self):
+        apt = Apt("", "")
+        self.manifest("plus", "tool@1.0+, test++:amd64, lib@1.0++")
+        cm.install_collection(self.store, "plus", recover=True, runner=apt)
+        for args in apt.commands:
+            self.assertEqual(args[-3:], ["tool=1.0[+]", "test++:amd64", "lib=1.0+[+]"])
+        with self.assertRaisesRegex(cm.CollectionError, "no packages"):
+            cm._recover_install([], False, Apt())
+
+    def test_unattended_version_changes_require_review(self):
+        for message in ("Packages were downgraded", "Held packages were changed"):
+            apt = Apt(f"E: {message} and -y was used without explicit approval.")
+            with self.assertRaisesRegex(cm.CollectionError, "without --yes"):
+                self.install(apt, assume_yes=True)
+            self.assertEqual(len(apt.commands), 1)
 
     def test_missing_dependency_or_archive_refreshes_once_in_private(self):
         missing = "x : Depends: y but it is not installable\nE: Unable to correct problems, you have held broken packages."
@@ -118,6 +137,8 @@ class RecoveryTests(unittest.TestCase):
             MISSING,
             failure("410 Gone"),
             missing,
+            missing.replace("it is not installable", "1:1.0-1 is to be installed"),
+            missing.replace("it is not installable", "it is not going to be installed"),
             "E: Unable to locate package y",
             missing + "\nE: The following information from --solver 3.0 may provide additional context:",
             "E: Unable to locate package x.y\nE: Couldn't find any package by glob 'x.y'",
@@ -160,6 +181,7 @@ class RecoveryTests(unittest.TestCase):
             "E: Failed to fetch https://example.invalid/503",
             "E: Some files failed to download",
             "E: Could not get lock",
+            "x : Conflicts: y but 1 is to be installed\nE: Unable to correct problems",
             "unrecognized diagnostics",
             (1, BUSY),
         ):
@@ -179,6 +201,16 @@ class RecoveryTests(unittest.TestCase):
             self.assertLessEqual(len(apt.stages), 3)
             self.assertFalse(self.hint.exists())
             self.assertFalse(any("--no-download" in args for args in apt.commands))
+
+    def test_mixed_failures_use_only_the_remaining_remedy(self):
+        mixed = DAMAGED + MISSING
+        for results in [(MISSING, "", mixed), (BUSY, mixed, "")]:
+            apt = Apt(*results, "", "")
+            self.install(apt)
+            self.assertEqual(len(apt.stages), 3)
+            self.assertEqual(sum("update" in call for call in apt.commands), 1)
+            self.assertIn("Acquire::http::No-Cache=true", apt.stages[-1])
+            self.assertFalse(self.hint.exists())
 
     def test_recover_in_both_orders_and_never_install_per_attempt(self):
         for results in [(MISSING, "", DAMAGED), (BUSY, MISSING, "")]:
@@ -234,6 +266,8 @@ class RecoveryTests(unittest.TestCase):
             "foo-",
             "foo-:amd64",
             "foo-@1",
+            "foo@1.0-",
+            "foo@1.0[+]",
             "file.deb/other",
             "./relative.deb",
             "foo*",
@@ -241,7 +275,7 @@ class RecoveryTests(unittest.TestCase):
             "app:amd64-",
         ]:
             with self.subTest(target=target):
-                self.manifest("bad", target)
+                self.manifest("bad", f'"{target}"')
                 with self.assertRaisesRegex(cm.CollectionError, "plain Debian"):
                     cm.install_collection(self.store, "bad", recover=True, runner=Apt())
 

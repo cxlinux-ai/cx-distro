@@ -318,7 +318,17 @@ APT_TARGET = re.compile(
 NO_CACHE = ["-o", "Acquire::http::No-Cache=true", "-o", "Acquire::https::No-Cache=true"]
 
 
-def _apt_remedy(output: str) -> str | None:
+def _recovery_arg(target: str) -> str:
+    # APT 2.6 can strip a trailing + and silently install 1.0 for a 1.0+
+    # pin. Match the literal character, or qualify a name like g++.
+    if not APT_TARGET.fullmatch(target) or target.endswith("-"):
+        raise CollectionError("recovery requires plain Debian package names and optional exact versions")
+    if target.endswith("+"):
+        return target[:-1] + "[+]" if "=" in target else target + ":native"
+    return target
+
+
+def _apt_remedy(output: str, *, refreshed: bool) -> str | None:
     """Classify C-locale acquisition diagnostics. Unrecognized errors stop."""
     errors = [s[3:] for s in output.splitlines() if s.startswith("E: ")]
     actions = set()
@@ -339,6 +349,8 @@ def _apt_remedy(output: str) -> str | None:
                 actions.add("retry")
             else:
                 return None
+        elif message.startswith(("Packages were downgraded and -y", "Held packages were changed and -y")):
+            return "confirm"
         elif message.startswith(("Unable to fetch some archives", "Some files failed to download")):
             continue
         elif (
@@ -347,7 +359,11 @@ def _apt_remedy(output: str) -> str | None:
             or (message.startswith("Version '") and message.endswith("was not found"))
         ):
             actions.add("refresh")
-        elif message.startswith("Unable to correct problems") and "but it is not installable" in output:
+        elif message.startswith("Unable to correct problems") and re.search(
+            r"\b(?:Pre-?)?Depends: [^\n]+ but (?:it is not (?:installable|going to be installed)|"
+            r"\S+ is to be installed)\b",
+            output,
+        ):
             actions.add("refresh")
         elif message.startswith(
             ("The following information from --solver", "Couldn't find any package by glob ")
@@ -355,9 +371,13 @@ def _apt_remedy(output: str) -> str | None:
             continue
         else:
             return None
-    if "refresh" in actions:
+    # Refresh first on mixed errors. A repeated 404 must not mask the
+    # still-unused clean retry for another archive.
+    if "refresh" in actions and not refreshed:
         return "refresh"
-    return "retry" if "retry" in actions else None
+    if "retry" in actions:
+        return "retry"
+    return "refresh" if "refresh" in actions else None
 
 
 def _recent_retry(hint: Path, key: bytes) -> bool:
@@ -385,8 +405,9 @@ def _remember_retry(hint: Path, key: bytes) -> None:
 
 def _recover_install(targets: list[str], assume_yes: bool, runner: Callable[..., Any]) -> None:
     """Recover before dpkg, using only the machine's configured APT sources."""
-    if not targets or any(not APT_TARGET.fullmatch(t) for t in targets):
-        raise CollectionError("recovery requires plain Debian package names and optional exact versions")
+    selectors = [_recovery_arg(t) for t in targets]
+    if not selectors:
+        raise CollectionError("no packages to recover")
     hint = Path.home() / ".cache" / "cx" / "apt-retry"
     key = hashlib.sha256("\n".join(sorted(targets)).encode()).digest()
     uncached = _recent_retry(hint, key)
@@ -425,6 +446,11 @@ def _recover_install(targets: list[str], assume_yes: bool, runner: Callable[...,
             "-o",
             "APT::Cmd::Pattern-Only=true",
         ]
+        download = ["--download-only", "--yes", "-q=1", "-c", str(stage)]
+        if not assume_yes:
+            # Allow staging so interactive users can review the real prompt.
+            # Neither flag is forwarded to apply or to unattended installs.
+            download.extend(["--allow-downgrades", "--allow-change-held-packages"])
         if uncached:
             print("APT: requesting fresh transfers based on the last successful retry.", file=sys.stderr)
         # One clean transfer and one index refresh, in either order.
@@ -443,8 +469,7 @@ def _recover_install(targets: list[str], assume_yes: bool, runner: Callable[...,
             ]
             print(f"APT: preparing archives (attempt {attempt + 1}/3).", file=sys.stderr)
             headers = NO_CACHE if uncached else []
-            download = ["--download-only", "--yes", "-q=1", "-c", str(stage)]
-            result = prepare([*common, *download, *headers, "--", *targets])
+            result = prepare([*common, *download, *headers, "--", *selectors])
             if result.returncode == 0:
                 # The file method may report success without caching a .deb.
                 if re.search(r"^Get:\d+ (file|cdrom):", result.stdout, re.MULTILINE):
@@ -452,7 +477,7 @@ def _recover_install(targets: list[str], assume_yes: bool, runner: Callable[...,
                 break
             # Drop partial files before making room for the next complete set.
             shutil.rmtree(archives)
-            remedy = _apt_remedy(result.stdout) if result.returncode == 100 else None
+            remedy = _apt_remedy(result.stdout, refreshed=refreshed) if result.returncode == 100 else None
             if remedy == "retry" and not retried:
                 print("APT: download or checksum error. Requesting a fresh copy.", file=sys.stderr)
                 uncached = retried = True
@@ -471,6 +496,7 @@ def _recover_install(targets: list[str], assume_yes: bool, runner: Callable[...,
             else:
                 reason = {
                     "denied": "repository access denied. Check credentials and permissions",
+                    "confirm": "run without --yes to review a downgrade or held package change",
                     "retry": "download still failing after a clean retry",
                     "refresh": "package or dependency still unavailable after refreshing indexes",
                 }.get(remedy, "check package pins, sources, locks and connectivity")
@@ -479,7 +505,7 @@ def _recover_install(targets: list[str], assume_yes: bool, runner: Callable[...,
         # Never retry this call: dpkg or a maintainer script may have changed
         # state before failing. Keep the caller's interactive confirmation.
         try:
-            runner([*common, "--no-download", *(["-y"] if assume_yes else []), "--", *targets], check=True)
+            runner([*common, "--no-download", *(["-y"] if assume_yes else []), "--", *selectors], check=True)
         except subprocess.CalledProcessError as exc:
             raise CollectionError("APT install failed. Check dpkg --audit before retrying.") from exc
         if retried and not refreshed:
